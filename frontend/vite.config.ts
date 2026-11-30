@@ -14,7 +14,9 @@ export default defineConfig(({ mode }) => {
       port: 3000,
     },
     define: {
-      "import.meta.env.VITE_API_BASE_URL": JSON.stringify(env.VITE_API_BASE_URL || "http://localhost:4000"),
+      "import.meta.env.VITE_API_BASE_URL": JSON.stringify(
+        process.env.VITE_API_BASE_URL || env.VITE_API_BASE_URL || "http://localhost:4000"
+      ),
     },
   };
 });

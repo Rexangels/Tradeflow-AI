@@ -1,0 +1,63 @@
+databases:
+  - name: tradeflow-db
+    databaseName: tradeflow
+    user: tradeflow
+    plan: free
+
+services:
+  - type: web
+    name: tradeflow-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate
+    startCommand: gunicorn tradeflow_api.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 120
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.9"
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tradeflow-db
+          property: connectionString
+      - key: DJANGO_CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: DJANGO_ADMIN_EMAIL
+        value: admin@tradeflow.local
+      - key: DJANGO_ADMIN_PASSWORD
+        generateValue: true
+      - key: TRADING_BROKER
+        value: alpaca
+      - key: ALPACA_MODE
+        value: paper
+      - key: ALPACA_API_KEY
+        sync: false
+      - key: ALPACA_API_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: MARKET_DATA_FALLBACK_MODE
+        value: strict
+      - key: TRADEFLOW_MICRO_ACCOUNT_MODE
+        value: "false"
+
+  - type: web
+    name: tradeflow-web
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: frontend/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: VITE_API_BASE_URL
+        sync: false

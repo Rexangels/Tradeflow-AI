@@ -108,7 +108,6 @@ function formatMoney(value: number): string {
 }
 
 export function BacktestsPage() {
-  const { symbol, timeframe, selectedAgent, latestBacktest, setLatestBacktest, setSelectedAgent } =
   const { symbol, timeframe, selectedAgent, latestBacktest, setSymbol, setLatestBacktest, setSelectedAgent } =
     useWorkspaceStore();
 
@@ -347,15 +346,6 @@ export function BacktestsPage() {
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={runBacktestMutation.isPending}
-            onClick={() => runBacktestMutation.mutate()}
-            className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 hover:from-emerald-300 hover:to-cyan-300 transition-all disabled:opacity-50"
-          >
-            <Play className="h-4 w-4 fill-current" />
-            {runBacktestMutation.isPending ? "Running Simulation..." : "Run Backtest"}
-          </button>
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
@@ -379,7 +369,6 @@ export function BacktestsPage() {
         </div>
 
         {/* Compact Editable Parameters Row */}
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-7">
           <label className="block space-y-1">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -677,7 +666,6 @@ export function BacktestsPage() {
       )}
 
       {/* 2. EMPTY STATE BEFORE FIRST RUN */}
-      {!latestBacktest && !runBacktestMutation.isPending && (
       {!latestBacktest && !screenerResult && !runBacktestMutation.isPending && (
         <section className="rounded-3xl border border-dashed border-slate-800 bg-slate-950/60 p-8 text-center">
           <FlaskConical className="mx-auto h-9 w-9 text-cyan-400/70" />

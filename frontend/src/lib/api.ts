@@ -19,15 +19,19 @@ import type {
 } from "../shared";
 
 function resolveCandidateApiBases(): string[] {
+  const envBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim().replace(/\/+$/, "");
+  const isHttps = typeof window !== "undefined" && window.location.protocol === "https:";
+  if (envBase && (isHttps || (!envBase.includes("localhost") && !envBase.includes("127.0.0.1")))) {
+    return [envBase];
+  }
   const host =
     typeof window !== "undefined" && window.location.hostname
       ? window.location.hostname
       : "localhost";
-  const envBase = import.meta.env.VITE_API_BASE_URL as string | undefined;
   const candidates = [
+    ...(envBase ? [envBase] : []),
     `http://${host}:8000`,
     `http://${host}:4000`,
-    ...(envBase ? [envBase] : []),
     "http://localhost:8000",
     "http://127.0.0.1:8000",
     "http://localhost:4000",
