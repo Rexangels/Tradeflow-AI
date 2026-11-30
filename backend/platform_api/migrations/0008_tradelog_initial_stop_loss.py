@@ -4,7 +4,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("platform_api", "0006_tradelog_benchmark_tracking"),
+        ("platform_api", "0007_market_data_snapshots"),
     ]
 
     operations = [

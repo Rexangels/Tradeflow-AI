@@ -1,4 +1,5 @@
 import logging
+import math
 from typing import Any, Optional
 
 from django.conf import settings
@@ -206,19 +207,21 @@ class OrderExecutionService:
             lot_unit_multiplier = 1000.0 if is_cent else 100000.0
             is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
             if is_crypto:
-                vol = round(qty, 2)
+                vol = float(qty)
                 logged_qty = vol
-            elif qty <= 10.0:
-                vol = round(qty, 2)
-                logged_qty = vol * lot_unit_multiplier
             else:
-                vol = round(qty / lot_unit_multiplier, 2)
-                logged_qty = qty
-
+                requested_lots = float(qty) if qty <= 10.0 else float(qty) / lot_unit_multiplier
+                # Round down to the conventional FX 0.01-lot step. The MT5
+                # gateway applies the symbol-specific minimum/step afterwards.
+                vol = math.floor((requested_lots + 1e-12) * 100.0) / 100.0
+                logged_qty = vol * lot_unit_multiplier
             if vol < 0.01:
-                vol = 0.01
-                if not is_crypto:
-                    logged_qty = vol * lot_unit_multiplier
+                return {
+                    "success": False,
+                    "broker": "MetaTrader 5",
+                    "error": "Order rejected: calculated volume is below the 0.01-lot minimum. Trade risk must not be increased to meet broker minimums.",
+                    "risk_assessment": assessment,
+                }
             mt5_res = mt5_client.execute_order(
                 symbol=disp_sym,
                 side=side,
@@ -290,15 +293,16 @@ class OrderExecutionService:
                 take_profit_price=take_profit,
             )
         except AlpacaAPIError as exc:
+            # Never retry a protected order as an unprotected market/limit order.
             require_sl = bool(RiskManager.get_rule_value("require_stop_loss", True))
-            if (stop_loss is not None or require_sl) and not bypass_risk:
-                logger.error("Alpaca bracket order rejected; refusing naked fallback: %s", exc)
+            if stop_loss is not None or take_profit is not None or (require_sl and not bypass_risk):
+                logger.error("Protected Alpaca order rejected; refusing unprotected fallback: %s", exc)
                 return {
                     "success": False,
-                    "error": f"Order rejected by broker (refusing unprotected fallback without stop-loss): {exc}",
+                    "error": f"Order rejected by broker (refusing unprotected fallback without stop-loss/take-profit): {exc}",
                     "risk_assessment": assessment,
                 }
-            logger.warning("Primary order submission failed (bypass_risk/no-SL): %s. Retrying plain order...", exc)
+            logger.warning("Unprotected Alpaca order failed; retrying standard order: %s", exc)
             try:
                 alpaca_response = client.place_order(
                     symbol=disp_sym,
@@ -309,7 +313,7 @@ class OrderExecutionService:
                     limit_price=limit_price,
                 )
             except AlpacaAPIError as second_exc:
-                logger.error(f"Alpaca order execution completely failed: {second_exc}")
+                logger.error("Alpaca order execution completely failed: %s", second_exc)
                 return {
                     "success": False,
                     "error": str(second_exc),
