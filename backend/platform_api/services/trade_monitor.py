@@ -581,20 +581,56 @@ class TradeMonitorService:
         }
 
     @classmethod
-    def auto_manage_open_positions(cls, breakeven_trigger_r: float = 1.0) -> dict[str, Any]:
+    def auto_manage_open_positions(cls, breakeven_trigger_r: float = 1.5) -> dict[str, Any]:
         """
         Automated in-flight position guardian:
         Checks all open positions and promotes Stop-Loss to Zero-Risk Breakeven
-        once unrealized favorable excursion reaches +1.0R (or `breakeven_trigger_r`).
-        Eliminates '+1R winners turning into -1R full losers'.
+        once unrealized favorable excursion reaches +1.5R (or `breakeven_trigger_r`),
+        avoiding early +1.0R pullback wick-outs before +2.0R targets are reached.
         """
         from .order_execution import OrderExecutionService
+        from .risk_manager import RiskManager
 
         try:
             positions = OrderExecutionService.get_open_positions()
         except Exception as exc:
             logger.warning("auto_manage_open_positions could not fetch positions: %s", exc)
             return {"checked": 0, "promoted_to_breakeven": [], "error": str(exc)}
+
+        # Optional Daily Profit Target basket close ("close_all_and_lock" mode)
+        rules = RiskManager.get_all_rules()
+        daily_profit_target_usd = float(rules.get("daily_profit_target_usd") or 0.0)
+        daily_profit_target_mode = str(rules.get("daily_profit_target_mode") or "pause_entries")
+        if daily_profit_target_usd > 0 and daily_profit_target_mode == "close_all_and_lock" and positions:
+            pnl_snapshot = RiskManager.get_daily_pnl_snapshot(positions)
+            if pnl_snapshot["net_usd"] >= daily_profit_target_usd:
+                closed_for_target: list[dict[str, Any]] = []
+                for pos in positions:
+                    disp_sym = format_display_symbol(pos.get("symbol", ""))
+                    if not disp_sym:
+                        continue
+                    close_res = OrderExecutionService.close_position(disp_sym)
+                    closed_for_target.append({
+                        "symbol": disp_sym,
+                        "success": bool(close_res.get("success")),
+                        "unrealized_pnl": float(pos.get("unrealized_pnl") or 0.0),
+                        "error": close_res.get("error"),
+                    })
+                logger.info(
+                    "Daily profit target ($%.2f) reached (net $%.2f). Closed %d open position(s).",
+                    daily_profit_target_usd,
+                    pnl_snapshot["net_usd"],
+                    len(closed_for_target),
+                )
+                return {
+                    "checked": len(positions),
+                    "promoted_to_breakeven": [],
+                    "skipped": [],
+                    "daily_profit_target_hit": True,
+                    "daily_profit_target_usd": daily_profit_target_usd,
+                    "net_daily_pnl": pnl_snapshot["net_usd"],
+                    "closed_for_daily_target": closed_for_target,
+                }
 
         promoted: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []

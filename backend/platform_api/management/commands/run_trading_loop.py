@@ -63,7 +63,7 @@ class Command(BaseCommand):
 
         be_report = {"checked": 0, "promoted_to_breakeven": []}
         try:
-            be_report = TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.0)
+            be_report = TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.5)
         except Exception as exc:
             logger.warning("Guardian auto_manage_open_positions failed: %s", exc)
             be_report = {"checked": 0, "promoted_to_breakeven": [], "error": str(exc)}

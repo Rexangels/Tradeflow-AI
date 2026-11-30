@@ -213,6 +213,47 @@ class RiskAndMicrostructureTests(TestCase):
         self.assertTrue(btc_ok)
         self.assertIsNone(btc_reason)
 
+    def test_daily_profit_target_pause_entries_blocks_new_orders_once_realized_hit(self):
+        RiskManager.update_rule("daily_profit_target_usd", 10.0)
+        RiskManager.update_rule("daily_profit_target_mode", "pause_entries")
+        TradeLog.objects.create(
+            agent=self.agent, symbol="EUR/USD", side="buy", qty=1000.0,
+            entry_price=1.0850, stop_loss=1.0820, status="closed",
+            realized_pnl=10.50, closed_at=timezone.now(),
+        )
+        with patch("platform_api.services.economic_calendar.EconomicCalendarService.is_news_blocked", return_value=(False, None, None)):
+            with patch("platform_api.services.session_filter.SessionFilterService.get_current_session_info", return_value={"is_rollover": False, "is_weekend": False, "favorable_for_trading": True}):
+                with patch("platform_api.services.market_data.get_forex_quote", return_value={"bid": 150.00, "ask": 150.01}):
+                    with patch.object(OrderExecutionService, "get_open_positions", return_value=[]):
+                        res = RiskManager.assess_order(
+                            symbol="USD/JPY", side="buy", qty=0.01,
+                            current_price=150.0, stop_loss=149.50, take_profit=151.0,
+                            account_data={"broker": "mt5", "equity": 1000.0, "leverage": 500, "isCentAccount": False},
+                        )
+        self.assertFalse(res["approved"])
+        self.assertTrue(res.get("daily_profit_locked"))
+        self.assertIn("Daily profit target ($10.00) reached", res["reason"])
+
+    def test_daily_profit_target_close_all_and_lock_closes_basket_when_combined_hits_target(self):
+        RiskManager.update_rule("daily_profit_target_usd", 10.0)
+        RiskManager.update_rule("daily_profit_target_mode", "close_all_and_lock")
+        TradeLog.objects.create(
+            agent=self.agent, symbol="EUR/USD", side="buy", qty=1000.0,
+            entry_price=1.0850, stop_loss=1.0820, status="closed",
+            realized_pnl=4.00, closed_at=timezone.now(),
+        )
+        open_positions = [
+            {"symbol": "GBP/USD", "side": "buy", "unrealized_pnl": 3.50, "avg_entry_price": 1.25, "current_price": 1.26},
+            {"symbol": "USD/JPY", "side": "sell", "unrealized_pnl": 3.00, "avg_entry_price": 150.0, "current_price": 149.7},
+        ]
+        with patch.object(OrderExecutionService, "get_open_positions", return_value=open_positions):
+            with patch.object(OrderExecutionService, "close_position", return_value={"success": True}) as mock_close:
+                res = TradeMonitorService.auto_manage_open_positions()
+        self.assertTrue(res.get("daily_profit_target_hit"))
+        self.assertEqual(mock_close.call_count, 2)
+        self.assertEqual(len(res["closed_for_daily_target"]), 2)
+        self.assertAlmostEqual(res["net_daily_pnl"], 10.50, places=2)
+
 
 class MtfBacktestAndDaemonTests(TestCase):
     def test_15m_backtest_uses_true_mtf_parity_and_emits_trigger_breakdown(self):

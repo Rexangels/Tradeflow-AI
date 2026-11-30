@@ -48,10 +48,14 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
     symbol = payload["symbol"].upper()
     timeframe = payload["timeframe"]
     raw_settings = payload.get("settings", {}) or {}
+    norm_sym = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
+    is_crypto_asset = any(k in norm_sym for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
+    default_fee_rate = 0.001 if is_crypto_asset else 0.0
+    default_slippage_rate = 0.0005 if is_crypto_asset else 0.0001
     settings = {
         "startingBalance": raw_settings.get("startingBalance", 10000),
-        "feeRate": raw_settings.get("feeRate", 0.001),
-        "slippageRate": raw_settings.get("slippageRate", 0.0005),
+        "feeRate": raw_settings.get("feeRate", default_fee_rate),
+        "slippageRate": raw_settings.get("slippageRate", default_slippage_rate),
         "positionSizeFraction": raw_settings.get("positionSizeFraction", 0.95),
         # Realistic-execution extensions (all optional, backward compatible).
         "spreadPips": raw_settings.get("spreadPips"),

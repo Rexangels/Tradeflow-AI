@@ -14,6 +14,8 @@ DEFAULT_RULES = {
     "max_positions": 5,                    # Maximum 5 concurrent open positions (capped at 1 in micro mode)
     "max_usd_directional_positions": 2,    # Maximum 2 correlated same-direction USD positions
     "daily_loss_limit_pct": 5.0,           # Stop trading if net realized + unrealized loss exceeds 5% today (capped at 2% in micro mode)
+    "daily_profit_target_usd": 0.0,        # Optional daily profit lock in USD (0 = disabled, e.g. 10.0 = $10/day)
+    "daily_profit_target_mode": "pause_entries",  # "pause_entries" | "close_all_and_lock"
     "min_rr_ratio": 1.5,                   # Minimum 1.5 reward-to-risk ratio
     "max_spread_to_sl_pct": 20.0,          # Reject trade if live spread exceeds 20% of stop-loss distance
     "require_stop_loss": True,             # Mandatory stop-loss on every order
@@ -178,6 +180,25 @@ class RiskManager:
             rules["min_rr_ratio"] = max(float(rules.get("min_rr_ratio", 1.5)), 1.5)
             rules["require_stop_loss"] = True
         return rules
+
+    @classmethod
+    def get_daily_pnl_snapshot(cls, positions: Optional[list[dict[str, Any]]] = None) -> dict[str, float]:
+        """
+        Computes today's realized PnL (including trades opened earlier and closed today)
+        plus current open unrealized PnL.
+        """
+        today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        daily_trades = TradeLog.objects.filter(
+            Q(closed_at__gte=today_start) | Q(closed_at__isnull=True, created_at__gte=today_start),
+            realized_pnl__isnull=False,
+        )
+        realized_usd = round(sum(float(t.realized_pnl or 0.0) for t in daily_trades), 2)
+        unrealized_usd = round(sum(float(p.get("unrealized_pnl") or 0.0) for p in (positions or [])), 2)
+        return {
+            "realized_usd": realized_usd,
+            "unrealized_usd": unrealized_usd,
+            "net_usd": round(realized_usd + unrealized_usd, 2),
+        }
 
     @classmethod
     def update_rule(cls, key: str, value: Any) -> RiskRule:
@@ -364,14 +385,10 @@ class RiskManager:
 
         # 5. Daily Loss Limit Check (Net Realized Closed Today + Open Unrealized Drawdown).
         # Unknown position data fails closed above.
-        today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        daily_trades = TradeLog.objects.filter(
-            Q(closed_at__gte=today_start) | Q(closed_at__isnull=True, created_at__gte=today_start),
-            realized_pnl__isnull=False,
-        )
-        daily_realized_net = sum(float(t.realized_pnl or 0.0) for t in daily_trades)
-        open_unrealized_net = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions)
-        net_daily_pnl = daily_realized_net + open_unrealized_net
+        pnl_snapshot = cls.get_daily_pnl_snapshot(positions)
+        daily_realized_net = pnl_snapshot["realized_usd"]
+        open_unrealized_net = pnl_snapshot["unrealized_usd"]
+        net_daily_pnl = pnl_snapshot["net_usd"]
         max_daily_loss_usd = (daily_loss_limit_pct / 100.0) * equity
         if net_daily_pnl <= -max_daily_loss_usd:
             return {
@@ -383,6 +400,25 @@ class RiskManager:
                 ),
                 "suggested_qty": 0.0,
             }
+
+        # 5B. Daily Profit Target Lock (optional ceiling — never forces entries, only locks green days)
+        daily_profit_target_usd = float(rules.get("daily_profit_target_usd") or 0.0)
+        daily_profit_target_mode = str(rules.get("daily_profit_target_mode") or "pause_entries")
+        if daily_profit_target_usd > 0:
+            locked_metric = (
+                net_daily_pnl if daily_profit_target_mode == "close_all_and_lock" else daily_realized_net
+            )
+            if locked_metric >= daily_profit_target_usd:
+                return {
+                    "approved": False,
+                    "reason": (
+                        f"Risk violation: Daily profit target (${daily_profit_target_usd:.2f}) reached "
+                        f"(realized: ${daily_realized_net:.2f}, unrealized: ${open_unrealized_net:.2f}, "
+                        f"mode: {daily_profit_target_mode}). New entries paused for the rest of the day."
+                    ),
+                    "suggested_qty": 0.0,
+                    "daily_profit_locked": True,
+                }
 
         # 6. Position Sizing & Max Risk Calculation (Unit vs Lot & Quote-Currency Aware)
         max_risk_usd = (max_risk_pct / 100.0) * equity

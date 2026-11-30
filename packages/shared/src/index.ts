@@ -600,6 +600,8 @@ export const riskRulesSchema = z.object({
   max_risk_pct: z.number().optional(),
   max_positions: z.number().optional(),
   daily_loss_limit_pct: z.number().optional(),
+  daily_profit_target_usd: z.number().optional(),
+  daily_profit_target_mode: z.enum(["pause_entries", "close_all_and_lock"]).optional(),
   min_rr_ratio: z.number().optional(),
   require_stop_loss: z.boolean().optional(),
   max_position_pct: z.number().optional(),
