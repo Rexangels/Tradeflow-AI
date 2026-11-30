@@ -32,15 +32,16 @@ class MT5Client:
         server: Optional[str] = None,
         path: Optional[str] = None,
     ):
-        raw_login = login or os.getenv("MT5_LOGIN", "477536967")
+        raw_login = login if login is not None else os.getenv("MT5_LOGIN", "")
         try:
             self.login = int(raw_login) if raw_login else None
         except (ValueError, TypeError):
             self.login = None
 
-        self.password = password or os.getenv("MT5_PASSWORD", "")
-        self.server = server or os.getenv("MT5_SERVER", "Exness-MT5Trial9")
-        self.path = path or os.getenv("MT5_PATH", "")
+        self.password = password if password is not None else os.getenv("MT5_PASSWORD", "")
+        self.server = server if server is not None else os.getenv("MT5_SERVER", "")
+        self.path = path if path is not None else os.getenv("MT5_PATH", "")
+        self.force_login = os.getenv("MT5_FORCE_LOGIN", "false").lower() == "true"
         self._connected = False
         self._last_failed_at: float = 0.0
         self._last_error_result: Optional[dict[str, Any]] = None
@@ -87,12 +88,16 @@ class MT5Client:
             and getattr(term_info, "connected", False)
         )
 
-        # If credentials provided and terminal is either not connected or on a different login, attempt explicit login
-        if self.login and self.server and (not already_connected or existing_info.login != self.login):
-            login_kwargs = {"login": self.login, "server": self.server}
-            if self.password:
-                login_kwargs["password"] = self.password
-
+        # Never hijack or log the user out of an already-connected MT5 desktop session
+        # unless MT5_FORCE_LOGIN=true is explicitly configured.
+        should_attempt_login = bool(
+            self.login
+            and self.server
+            and self.password
+            and (not already_connected or (self.force_login and existing_info.login != self.login))
+        )
+        if should_attempt_login:
+            login_kwargs = {"login": self.login, "server": self.server, "password": self.password}
             authorized = mt5.login(**login_kwargs)
             if not authorized:
                 err_code, err_desc = mt5.last_error()
@@ -190,13 +195,23 @@ class MT5Client:
         if positions is None:
             return []
 
+        account_info = mt5.account_info()
+        is_cent = bool(
+            account_info
+            and (
+                "usc" in str(getattr(account_info, "currency", "")).lower()
+                or "cent" in str(getattr(account_info, "currency", "")).lower()
+            )
+        )
+        divisor = 100.0 if is_cent else 1.0
+
         result = []
         for pos in positions:
             side = "buy" if pos.type == 0 else "sell"
             entry_px = float(pos.price_open)
             curr_px = float(pos.price_current)
             qty_val = float(pos.volume)
-            pnl = round(float(pos.profit), 2)
+            pnl = round(float(pos.profit) / divisor, 2)
             cost_val = round(qty_val * entry_px, 2)
             market_val = round(qty_val * curr_px, 2)
             pnl_pct = round((pnl / cost_val) * 100.0, 2) if cost_val > 0 else 0.0
@@ -216,6 +231,7 @@ class MT5Client:
                 "cost_basis": cost_val,
                 "unrealized_pnl": pnl,
                 "unrealized_pnl_pct": pnl_pct,
+                "is_cent_account": is_cent,
                 "stop_loss": float(pos.sl) if pos.sl > 0 else None,
                 "take_profit": float(pos.tp) if pos.tp > 0 else None,
                 "comment": pos.comment,
@@ -339,17 +355,21 @@ class MT5Client:
 
         if stop_loss is not None:
             sl_val = float(stop_loss)
-            if is_buy:
-                request["sl"] = round(sl_val if sl_val < price else (price - (300 * point)), digits)
-            else:
-                request["sl"] = round(sl_val if sl_val > price else (price + (300 * point)), digits)
+            if (is_buy and sl_val >= price) or (not is_buy and sl_val <= price):
+                return {
+                    "success": False,
+                    "error": f"MT5 order rejected: stop_loss ({sl_val}) is on wrong side of live {side.upper()} price ({price}).",
+                }
+            request["sl"] = round(sl_val, digits)
 
         if take_profit is not None:
             tp_val = float(take_profit)
-            if is_buy:
-                request["tp"] = round(tp_val if tp_val > price else (price + (600 * point)), digits)
-            else:
-                request["tp"] = round(tp_val if tp_val < price else (price - (600 * point)), digits)
+            if (is_buy and tp_val <= price) or (not is_buy and tp_val >= price):
+                return {
+                    "success": False,
+                    "error": f"MT5 order rejected: take_profit ({tp_val}) is on wrong side of live {side.upper()} price ({price}).",
+                }
+            request["tp"] = round(tp_val, digits)
 
         result = mt5.order_send(request)
         if result is None:

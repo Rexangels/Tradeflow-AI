@@ -39,10 +39,10 @@ export function AppShell() {
   const isPaper = (account?.mode ?? "paper") === "paper";
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_38%),linear-gradient(180deg,_#030712,_#0b1120)] text-slate-100 font-sans">
-      <div className="mx-auto flex min-h-screen max-w-[1700px]">
+    <div className="min-h-screen w-full overflow-x-hidden bg-[radial-gradient(circle_at_top,_rgba(14,165,233,0.14),_transparent_38%),linear-gradient(180deg,_#030712,_#0b1120)] text-slate-100 font-sans">
+      <div className="mx-auto flex min-h-screen w-full max-w-[1600px]">
         {/* Sidebar */}
-        <aside className="hidden w-72 shrink-0 border-r border-slate-800/80 bg-slate-950/80 px-6 py-8 backdrop-blur xl:flex xl:flex-col xl:justify-between">
+        <aside className="hidden w-60 shrink-0 border-r border-slate-800/80 bg-slate-950/80 px-4 py-6 backdrop-blur xl:flex xl:flex-col xl:justify-between">
           <div>
             <div className="rounded-3xl border border-cyan-500/20 bg-gradient-to-b from-cyan-950/40 to-slate-900/60 p-5 shadow-lg shadow-cyan-950/20">
               <div className="flex items-center justify-between">
@@ -119,12 +119,12 @@ export function AppShell() {
         </aside>
 
         {/* Main Workspace Area */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/80 px-6 py-3.5 backdrop-blur">
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <div className="flex items-center gap-3">
-                <div className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                <div>
+        <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+          <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/80 px-4 py-3 backdrop-blur lg:px-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+                <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs uppercase tracking-[0.2em] font-bold text-slate-400">
                       Market Watch
@@ -133,20 +133,41 @@ export function AppShell() {
                       {symbol}
                     </span>
                   </div>
-                  <h2 className="text-lg font-bold text-slate-100">
+                  <h2 className="truncate text-base font-bold text-slate-100 sm:text-lg">
                     {account?.broker === "mt5" ? "Exness MT5 Strategy Desk" : "Alpaca Forex Strategy Desk"}
                   </h2>
                 </div>
               </div>
 
+              {/* Compact nav for screens below xl where sidebar is hidden */}
+              <nav className="flex items-center gap-1 xl:hidden">
+                {navItems.map(({ to, label, icon: Icon }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    className={({ isActive }) =>
+                      cn(
+                        "flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors",
+                        isActive
+                          ? "bg-cyan-500 text-slate-950 font-semibold"
+                          : "text-slate-300 hover:bg-slate-900/80 hover:text-slate-100",
+                      )
+                    }
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{label}</span>
+                  </NavLink>
+                ))}
+              </nav>
+
               {/* Controls & Quick Selector */}
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="flex items-center gap-1.5 rounded-2xl border border-slate-800 bg-slate-900/80 p-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-800 bg-slate-900/80 p-1">
                   <select
                     aria-label="Active Forex Pair"
                     value={symbol}
                     onChange={(e) => setSymbol(e.target.value)}
-                    className="rounded-xl bg-slate-950 px-3 py-1.5 text-xs font-semibold text-slate-100 outline-none border border-slate-700/60"
+                    className="rounded-xl bg-slate-950 px-2.5 py-1.5 text-xs font-semibold text-slate-100 outline-none border border-slate-700/60"
                   >
                     {POPULAR_MARKETS.map((m) => (
                       <option key={m} value={m}>
@@ -155,14 +176,14 @@ export function AppShell() {
                     ))}
                   </select>
 
-                  <div className="flex items-center gap-1 pl-1">
+                  <div className="flex items-center gap-0.5 pl-0.5">
                     {TIMEFRAME_OPTIONS.map((tf) => (
                       <button
                         key={tf}
                         type="button"
                         onClick={() => setTimeframe(tf)}
                         className={cn(
-                          "rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors",
+                          "rounded-lg px-2 py-1 text-xs font-semibold transition-colors",
                           timeframe === tf
                             ? "bg-cyan-500 text-slate-950"
                             : "text-slate-400 hover:text-slate-200",
@@ -175,7 +196,7 @@ export function AppShell() {
                 </div>
 
                 {account && (
-                  <div className="hidden sm:flex items-center gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-3.5 py-1.5 text-xs font-mono">
+                  <div className="hidden md:flex items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-xs font-mono">
                     <span className="text-slate-400">
                       {account.broker === "mt5" ? "Margin Free:" : "Power:"}
                     </span>
@@ -188,7 +209,7 @@ export function AppShell() {
             </div>
           </header>
 
-          <main className="flex-1 p-6 overflow-y-auto">
+          <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-4 lg:p-5">
             <Outlet />
           </main>
         </div>

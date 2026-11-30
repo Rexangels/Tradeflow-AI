@@ -290,19 +290,25 @@ def run_agent_cycle(user, agent: Optional[Agent] = None, symbol: Optional[str] =
             "reasons": reasoning_parts,
         })
 
-        # Autonomous execution trigger: Requires Top-Down alignment + No news block + Good session
+        # Autonomous execution trigger: Requires Top-Down alignment + No news block + Asset-aware session
+        session_ok, _session_reason = SessionFilterService.is_symbol_tradeable_in_session(sym, session_info)
         can_auto_trade = (
             auto_trade
             and is_aligned
             and direction in {"long", "short"}
             and confidence >= 0.65
             and not is_news_blocked
-            and session_info["favorable_for_trading"]
+            and session_ok
         )
 
         if can_auto_trade and suggested_side:
-            active_broker = OrderExecutionService.get_active_broker()
-            qty = 0.01 if active_broker == "mt5" else 1000.0
+            qty = RiskManager.calculate_position_size(
+                symbol=sym,
+                side=suggested_side,
+                current_price=float(mtf["entry_price"] or 0.0),
+                stop_loss=mtf["stop_loss"],
+                account_data=client_mode,
+            )
             order_res = OrderExecutionService.execute_order(
                 symbol=sym,
                 side=suggested_side,
@@ -334,6 +340,100 @@ def run_agent_cycle(user, agent: Optional[Agent] = None, symbol: Optional[str] =
     }
 
 
+def _get_scan_universe(limit: int = 16) -> list[str]:
+    """Return watched pairs from DB merged with default active universe + Gold/Crypto (deduped)."""
+    from .alignment_scanner import DEFAULT_SCAN_UNIVERSE
+
+    watched: list[str] = []
+    try:
+        watched = list(
+            ForexPairConfig.objects.filter(is_watched=True)
+            .order_by("symbol")
+            .values_list("symbol", flat=True)
+        )
+    except Exception:
+        watched = []
+
+    seen: set[str] = set()
+    universe: list[str] = []
+    priority_extras = ["XAU/USD", "BTC/USD", "ETH/USD"]
+    for raw in watched + priority_extras + list(DEFAULT_SCAN_UNIVERSE):
+        disp = format_display_symbol(raw)
+        if disp not in seen:
+            seen.add(disp)
+            universe.append(disp)
+        if len(universe) >= limit:
+            break
+    return universe
+
+
+def _wants_intraday_mode(message: str) -> bool:
+    msg = (message or "").lower()
+    return any(
+        k in msg
+        for k in (
+            "intraday", "15 to 1hr", "15 to 1h", "15m to 1h", "15-1h",
+            "15 min to 1", "15min to 1", "1h time", "1hr time", "1 hour time",
+            "15 min", "15m", "m15", "scalp",
+        )
+    )
+
+
+def _scan_watchlist_opportunities(
+    symbols: Optional[list[str]] = None,
+    mode: str = "swing",
+) -> list[dict[str, Any]]:
+    """Scan watched pairs for live TRADEABLE setups respecting regime, news, and session gates."""
+    from .economic_calendar import EconomicCalendarService
+    from .multi_timeframe import MultiTimeframeService
+    from .session_filter import SessionFilterService
+
+    universe = symbols or _get_scan_universe()
+    session_info = SessionFilterService.get_current_session_info()
+    rows: list[dict[str, Any]] = []
+
+    for sym in universe:
+        try:
+            mtf = MultiTimeframeService.analyze_top_down(sym, mode=mode)
+            news_blocked, news_reason, _ = EconomicCalendarService.is_news_blocked(sym)
+            session_ok, session_reason = SessionFilterService.is_symbol_tradeable_in_session(sym, session_info)
+            tradeable = bool(mtf.get("is_aligned")) and bool(mtf.get("suggested_side")) and not news_blocked and session_ok
+            status = (
+                "TRADEABLE"
+                if tradeable
+                else (
+                    "NEWS_BLOCKED"
+                    if news_blocked
+                    else ("SESSION_CLOSED" if not session_ok else str(mtf.get("confluence_quality") or "WAITING"))
+                )
+            )
+            rows.append({
+                "symbol": sym,
+                "mode": mode,
+                "tradeable": tradeable,
+                "status": status,
+                "score": float(mtf.get("composite_score") or 0.0),
+                "macro_bias_4h": mtf.get("macro_bias_4h"),
+                "intraday_bias_1h": mtf.get("intraday_bias_1h"),
+                "regime": mtf.get("regime"),
+                "h1_direction": mtf.get("h1", {}).get("direction"),
+                "m15_direction": mtf.get("m15", {}).get("direction"),
+                "m15_trigger": mtf.get("m15", {}).get("trigger_type", "none"),
+                "suggested_side": mtf.get("suggested_side"),
+                "entry_price": mtf.get("entry_price"),
+                "stop_loss": mtf.get("stop_loss"),
+                "take_profit": mtf.get("take_profit"),
+                "rr_ratio": mtf.get("rr_ratio"),
+                "rejection_reason": news_reason or session_reason or mtf.get("rejection_reason"),
+                "mtf": mtf,
+            })
+        except Exception as exc:
+            logger.debug("Watchlist scan skipped %s: %s", sym, exc)
+
+    rows.sort(key=lambda r: (0 if r["tradeable"] else 1, -r["score"]))
+    return rows
+
+
 def _guess_symbol_from_text(message: str) -> Optional[str]:
     if not message:
         return None
@@ -346,17 +446,12 @@ def _guess_symbol_from_text(message: str) -> Optional[str]:
     if clean_msg.upper() in STOP_WORDS:
         return None
 
-    # Check open positions first
-    try:
-        from .order_execution import OrderExecutionService
-        open_pos = OrderExecutionService.get_open_positions()
-        for p in open_pos:
-            if p["symbol"].lower() in clean_msg.lower():
-                return p["symbol"]
-    except Exception:
-        pass
+    # Check slashed format and known tickers in order of earliest appearance in text
+    # so mentioning an existing open position ("Your existing BTC/USD position...") never
+    # hijacks the primary symbol being discussed or proposed.
+    upper_msg = clean_msg.upper()
+    candidates: list[tuple[int, str]] = []
 
-    # Check crypto tickers and aliases first
     crypto_alias_map = {
         "BITCOIN": "BTC/USD",
         "BTC": "BTC/USD",
@@ -378,25 +473,40 @@ def _guess_symbol_from_text(message: str) -> Optional[str]:
         "SILVER": "XAG/USD",
         "XAG": "XAG/USD",
     }
-    for kw, target in crypto_alias_map.items():
-        if re.search(rf"\b{kw}\b", clean_msg.upper()):
-            return target
 
-    # Check forex pairs
-    clean_upper = clean_msg.upper().replace("/", "")
+    for m in re.finditer(r"\b([A-Z]{3,4})/([A-Z]{3})\b", upper_msg):
+        candidates.append((m.start(), f"{m.group(1)}/{m.group(2)}"))
+
     for pair in FOREX_PAIRS_SET:
-        if pair in clean_upper:
-            return format_display_symbol(pair)
+        slashed = format_display_symbol(pair)
+        for pat in (rf"\b{re.escape(slashed)}\b", rf"\b{pair}\b"):
+            m = re.search(pat, upper_msg)
+            if m:
+                candidates.append((m.start(), slashed))
 
-    # Check common stock tickers
+    for kw, target in crypto_alias_map.items():
+        m = re.search(rf"\b{kw}\b", upper_msg)
+        if m:
+            candidates.append((m.start(), target))
+
     for ticker in ("AAPL", "TSLA", "NVDA", "MSFT", "AMZN", "GOOGL", "META", "SPY", "QQQ"):
-        if re.search(rf"\b{ticker}\b", clean_msg.upper()):
-            return ticker
+        m = re.search(rf"\b{ticker}\b", upper_msg)
+        if m:
+            candidates.append((m.start(), ticker))
 
-    # Check slashed format like EUR/USD or SOL/USD
-    match = re.search(r"\b([A-Z]{3,4})/([A-Z]{3})\b", clean_msg.upper())
-    if match:
-        return f"{match.group(1)}/{match.group(2)}"
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+
+    # Fallback: check open positions only if no explicit symbol appeared above
+    try:
+        from .order_execution import OrderExecutionService
+        open_pos = OrderExecutionService.get_open_positions()
+        for p in open_pos:
+            if p["symbol"].lower() in clean_msg.lower():
+                return p["symbol"]
+    except Exception:
+        pass
 
     return None
 
@@ -426,15 +536,35 @@ def _extract_last_proposed_plan(thread: Optional[ChatThread]) -> dict[str, Any]:
         recent_msgs = list(thread.messages.filter(role__in=["assistant", "tool"]).order_by("-created_at")[:6])
         for m in recent_msgs:
             text = m.content or ""
-            side_match = re.search(r"(?:Suggested\s+Side|Side)\s*:\s*\*{0,2}(BUY|SELL|LONG|SHORT)\*{0,2}", text, re.IGNORECASE)
+            side_match = re.search(
+                r"(?:Suggested\s+Side|Side)\s*:\s*\*{0,2}(BUY|SELL|LONG|SHORT)\*{0,2}"
+                r"|\b(?:Execute|initiate)\s+a\s+(BUY|SELL)\s+(?:order|on)",
+                text,
+                re.IGNORECASE,
+            )
             if not side_match:
                 continue
-            raw_side = side_match.group(1).upper()
+            raw_side = (side_match.group(1) or side_match.group(2)).upper()
             side = "buy" if raw_side in ("BUY", "LONG") else "sell"
-            sl_match = re.search(r"(?:Stop-Loss|SL)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
-            tp_match = re.search(r"(?:Take-Profit|TP)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
-            size_match = re.search(r"(?:Size\s*:\s*\*{0,2})?([\d.]+)\s*lot", text, re.IGNORECASE)
-            sym = _guess_symbol_from_text(text)
+            sl_match = re.search(r"(?:Stop[\s-]*Loss(?:\s*\(SL\))?|SL)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
+            tp_match = re.search(r"(?:Take[\s-]*Profit(?:\s*\(TP\))?|TP)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
+            size_match = re.search(r"(?:(?:Quantity|Size)\s*:\s*\*{0,2})?([\d.]+)\s*lot", text, re.IGNORECASE)
+            # Prefer symbol explicitly paired with the proposed action (e.g. "0.05 lot NZD/USD",
+            # "SELL on NZD/USD", "NZD/USD Institutional Analysis") over unrelated position mentions.
+            sym = None
+            action_sym_patterns = (
+                r"[\d.]+\s*lots?\s+(?:of\s+)?([A-Z]{3,4}/[A-Z]{3})\b",
+                r"\b(?:BUY|SELL|LONG|SHORT)\s+(?:[\d.]+\s*(?:lots?\s+)?)?(?:on\s+|of\s+)?([A-Z]{3,4}/[A-Z]{3})\b",
+                r"\b([A-Z]{3,4}/[A-Z]{3})\s+(?:Institutional\s+Analysis|Intraday\s+(?:BUY|SELL))",
+                r"TOP\s+TRADEABLE\s+SETUP[^:]*:\s*([A-Z]{3,4}/[A-Z]{3})\b",
+            )
+            for pat in action_sym_patterns:
+                m = re.search(pat, text, re.IGNORECASE)
+                if m:
+                    sym = format_display_symbol(m.group(1))
+                    break
+            if not sym:
+                sym = _guess_symbol_from_text(text)
             return {
                 "symbol": sym,
                 "side": side,
@@ -517,7 +647,7 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
             }
         return {"action": "close_position", "summary": f"Could not close position for {target_sym}: {res.get('error')}"}
 
-    # Bare confirmation ("execute", "proceed", "yes, do it", "confirm") after a proposal.
+    # Bare confirmation ("execute", "execute trade", "proceed", "yes, do it", "confirm") after a proposal.
     if re.match(r"^(execute|proceed|confirm|yes|ok|okay|do it|go ahead|place it|take it|execute it|execute now|send it)\b", msg) and not re.search(r"\b(buy|sell|long|short)\b", msg):
         proposed = _extract_last_proposed_plan(chat_thread)
         last_sym = _guess_symbol_from_text(message) or proposed.get("symbol") or _get_last_discussed_symbol(chat_thread) or "BTC/USD"
@@ -525,7 +655,12 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         from .multi_timeframe import MultiTimeframeService
 
         try:
-            mtf = MultiTimeframeService.analyze_top_down(disp_sym)
+            mtf = MultiTimeframeService.analyze_top_down(disp_sym, mode="swing")
+            # If swing isn't aligned (e.g. assistant proposed an intraday 1H+15M setup), also check intraday
+            if not mtf.get("is_aligned"):
+                intra_mtf = MultiTimeframeService.analyze_top_down(disp_sym, mode="intraday")
+                if intra_mtf.get("is_aligned"):
+                    mtf = intra_mtf
         except Exception as exc:
             return {"action": "confirm_failed", "summary": f"No order placed: market read failed ({exc})."}
         side = (mtf.get("suggested_side") or proposed.get("side") or "").lower()
@@ -538,10 +673,36 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
                     f"Say e.g. 'buy 0.01 {disp_sym}' or 'sell 0.01 {disp_sym}' to force a directional ticket anyway, or set a watch."
                 ),
             }
-        active_broker = OrderExecutionService.get_active_broker()
-        qty = proposed.get("qty") or (0.01 if active_broker == "mt5" else 1000.0)
+        # Prefer fresh live-anchored SL/TP from aligned MTF read so minor price drift since the
+        # proposal message never drops the realized R:R below 1.5R; fall back to proposed SL/TP.
         stop_loss = mtf.get("stop_loss") or proposed.get("stop_loss")
         take_profit = mtf.get("take_profit") or proposed.get("take_profit")
+        live_ref_px = mtf.get("entry_price")
+        if live_ref_px is None:
+            try:
+                q = get_forex_quote(disp_sym)
+                live_ref_px = q.get("ask") if side == "buy" else q.get("bid")
+            except Exception:
+                live_ref_px = latest_price(normalize_symbol(disp_sym))
+        # Re-anchor TP to preserve >= 2.0R if price moved slightly since the proposal was printed
+        if stop_loss is not None and live_ref_px:
+            sl_dist = abs(float(live_ref_px) - float(stop_loss))
+            if sl_dist > 0 and (
+                take_profit is None
+                or abs(float(take_profit) - float(live_ref_px)) / sl_dist < 1.6
+            ):
+                is_jpy = "JPY" in normalize_symbol(disp_sym)
+                decimals = 2 if float(live_ref_px) > 500 else (3 if is_jpy else 5)
+                take_profit = round(
+                    float(live_ref_px) + sl_dist * 2.0 if side == "buy" else float(live_ref_px) - sl_dist * 2.0,
+                    decimals,
+                )
+        qty = proposed.get("qty") or RiskManager.calculate_position_size(
+            symbol=disp_sym,
+            side=side,
+            current_price=float(live_ref_px or 0.0),
+            stop_loss=stop_loss,
+        )
         res = OrderExecutionService.execute_order(
             symbol=disp_sym, side=side, qty=qty,
             stop_loss=stop_loss, take_profit=take_profit,
@@ -565,21 +726,33 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         }
 
     # Guard against pure inquiry / analytical phrases so we don't accidentally execute when user asks questions
-    inquiry_phrases = (
+    question_phrases = (
         "see if", "check if", "can we", "could we", "should we", "is it good",
         "is it safe", "can our ai", "can you", "what if", "how to", "why", "when to",
-        "analyse", "analyze", "what crypto", "which pair"
+        "what crypto", "which pair",
     )
-    is_inquiry = any(p in msg for p in inquiry_phrases)
-    has_explicit_cmd = any(k in msg for k in ("now execute", "please execute", "go ahead and execute", "execute now", "place order now", "let buy", "let's buy", "lets buy", "buy it"))
-    if is_inquiry and not has_explicit_cmd:
+    is_question = "?" in msg or any(p in msg for p in question_phrases)
+    is_pure_analysis = any(p in msg for p in ("analyse", "analyze"))
+    has_explicit_cmd = any(
+        k in msg
+        for k in (
+            "now execute", "please execute", "go ahead and execute", "execute now",
+            "and execute", "execute a ", "execute the ", "execute trade", "execute order",
+            "place order now", "place a trade", "take a trade",
+            "let buy", "let's buy", "lets buy", "buy it",
+        )
+    )
+    if (is_question and not any(k in msg for k in ("now execute", "please execute", "go ahead and execute", "execute now", "place order now"))) or (is_pure_analysis and not has_explicit_cmd):
         return None
 
     # Check for trade execution intent
     # 1. Direct explicit buy/sell (e.g. "buy 0.01 lot EUR/USD", "buy eur/usd", "sell 0.01 EUR/USD", "let buy it", "buy it")
     trade_match = re.search(r"\b(buy|sell|long|short)\b(?:\s+([\d,.]+)\s*(?:lot|lots|units)?)?(?:\s+([a-zA-Z]{1,6}(?:/[a-zA-Z]{3})?))?", msg)
-    # 2. General execution intent (e.g. "execute trade on EUR/USD", "enter trade", "place the trade", "take trade")
-    exec_match = re.search(r"\b(execute|place|enter|open|take)\b.*?\b(trade|order|position)\b", msg)
+    # 2. General execution intent (matches both "execute trade" and "look for profitable trades ... and execute")
+    exec_match = (
+        re.search(r"\b(execute|place|enter|open|take)\b.*?\b(trade|trades|order|position)\b", msg)
+        or re.search(r"\b(trade|trades|setup|setups|opportunity|opportunities)\b.*?\b(and\s+execute|execute\s+it|execute\s+now|execute)\b", msg)
+    )
 
     if trade_match or exec_match:
         side = None
@@ -603,6 +776,37 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         else:
             raw_sym = _guess_symbol_from_text(message)
 
+        # Open-ended execution request (e.g. "analyse and execute a possible trade on 15m"):
+        # scan the ENTIRE watchlist to find the highest-confluence TRADEABLE setup instead of
+        # blindly failing on a single conflicted chart pair.
+        open_ended_exec = exec_match is not None and not raw_sym and not side
+        mtf = None
+        if open_ended_exec:
+            scan_mode = "intraday" if _wants_intraday_mode(message) else "swing"
+            scanned = _scan_watchlist_opportunities(mode=scan_mode)
+            best = next((r for r in scanned if r["tradeable"]), None)
+            # If user asked for intraday and none aligned, also check swing (and vice versa if swing empty on intraday ask)
+            if not best and scan_mode == "intraday":
+                swing_scanned = _scan_watchlist_opportunities(mode="swing")
+                best = next((r for r in swing_scanned if r["tradeable"]), None)
+            if not best:
+                summary_lines = [
+                    f"{r['symbol']}: {r['status']} (4H {r['macro_bias_4h']}, 1H {(r['h1_direction'] or 'neutral').upper()}, 15M {(r['m15_direction'] or 'neutral').upper()})"
+                    for r in scanned[:10]
+                ]
+                return {
+                    "action": "execute_order_no_aligned_setup",
+                    "summary": (
+                        f"No order placed: scanned {len(scanned)} watched pairs ({scan_mode} mode) and found 0 aligned TRADEABLE setups "
+                        f"passing regime, news, and session gates. Watchlist snapshot: "
+                        + " | ".join(summary_lines)
+                    ),
+                    "scanned_count": len(scanned),
+                }
+            raw_sym = best["symbol"]
+            side = str(best["suggested_side"]).lower()
+            mtf = best["mtf"]
+
         if not raw_sym and chat_thread:
             raw_sym = _get_last_discussed_symbol(chat_thread)
 
@@ -613,18 +817,10 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         disp_sym = format_display_symbol(raw_sym)
         active_broker = OrderExecutionService.get_active_broker()
 
-        # Parse lot / qty:
-        lot_match = re.search(r"([\d,.]+)\s*(?:lot|lots)", msg)
-        if lot_match:
-            qty = float(lot_match.group(1))
-        elif raw_qty:
-            qty = float(raw_qty.replace(",", ""))
-        else:
-            qty = 0.01 if active_broker == "mt5" else 1000.0
-
         # If side is not specified (e.g. "execute trade on EUR/USD"), infer from top-down confluence:
         from .multi_timeframe import MultiTimeframeService
-        mtf = MultiTimeframeService.analyze_top_down(disp_sym)
+        if mtf is None:
+            mtf = MultiTimeframeService.analyze_top_down(disp_sym)
 
         if not side:
             if mtf.get("suggested_side"):
@@ -657,7 +853,21 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
 
         # Fetch live price for geometry & fallback calculations
         norm_sym = normalize_symbol(disp_sym)
-        curr_px = latest_price(norm_sym)
+        curr_px = mtf.get("entry_price") or latest_price(norm_sym)
+
+        # Parse lot / qty (or compute dynamic risk-based size when user didn't specify a fixed size):
+        lot_match = re.search(r"([\d,.]+)\s*(?:lot|lots)", msg)
+        if lot_match:
+            qty = float(lot_match.group(1))
+        elif raw_qty:
+            qty = float(raw_qty.replace(",", ""))
+        else:
+            qty = RiskManager.calculate_position_size(
+                symbol=disp_sym,
+                side=side,
+                current_price=float(curr_px or 0.0),
+                stop_loss=sl,
+            )
 
         # Dynamic fallback SL & TP if neither prompt nor confluence provided them:
         if not sl and curr_px:
@@ -794,15 +1004,18 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
     # 2. Forex & Crypto Market Data & Institutional Multi-Timeframe Confluence Context
     crypto_kws = ("crypto", "btc", "eth", "sol", "xrp", "doge", "ltc", "ada", "bnb", "bitcoin", "ethereum", "gold", "silver")
     all_kws = ("forex", "eur", "gbp", "jpy", "usd", "market", "price", "signal", "pair", "trade", "long", "short") + crypto_kws
+    active_mtf_aligned: Optional[bool] = None
     if symbol or any(kw in message for kw in all_kws):
         target_sym = symbol or "BTC/USD"
         try:
             quote = get_forex_quote(target_sym)
+            quote_source = quote.get("source") or "fallback/cached"
             contexts.append(
                 ToolContext(
                     name="forex_market_quote",
                     content=(
-                        f"Live Quote for {quote['symbol']}: Bid: {quote['bid']}, Ask: {quote['ask']}, Mid: {quote['mid']}, "
+                        f"Live Quote for {quote['symbol']} [Source: {quote_source}]: "
+                        f"Bid: {quote['bid']}, Ask: {quote['ask']}, Mid: {quote['mid']}, "
                         f"Spread: {quote['spread_pips']}."
                     ),
                 )
@@ -813,25 +1026,40 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
             from .session_filter import SessionFilterService
 
             mtf = MultiTimeframeService.analyze_top_down(target_sym)
+            active_mtf_aligned = bool(mtf.get("is_aligned"))
             is_news_blocked, news_reason, news_event = EconomicCalendarService.is_news_blocked(target_sym)
             session_info = SessionFilterService.get_current_session_info()
+            session_ok, session_block_reason = SessionFilterService.is_symbol_tradeable_in_session(target_sym, session_info)
 
             atr_text = mtf["m15"].get("atr_display") or f"{mtf['m15']['atr_pips']} pips"
+            suggested_size_str = ""
+            if mtf.get("suggested_side") and mtf.get("entry_price") and mtf.get("stop_loss"):
+                dyn_size = RiskManager.calculate_position_size(
+                    symbol=target_sym,
+                    side=mtf["suggested_side"],
+                    current_price=float(mtf["entry_price"]),
+                    stop_loss=mtf["stop_loss"],
+                )
+                unit_lbl = "lot" if OrderExecutionService.get_active_broker() == "mt5" else "units"
+                suggested_size_str = f", Suggested Risk-Sized Qty: {dyn_size} {unit_lbl}"
+
             plan_str = (
                 f"Suggested Side: {mtf['suggested_side'].upper()}, Calculated Entry: {mtf['entry_price']}, "
-                f"Stop-Loss: {mtf['stop_loss']}, Take-Profit: {mtf['take_profit']} (R:R {mtf['rr_ratio']}R)."
+                f"Stop-Loss: {mtf['stop_loss']}, Take-Profit: {mtf['take_profit']} (R:R {mtf['rr_ratio']}R){suggested_size_str}."
                 if mtf.get("suggested_side") else
                 f"Suggested Side: HOLD. Actionable Plan: STAND DOWN (No entry permitted due to {mtf['confluence_quality']} alignment)."
             )
 
+            regime_name = mtf.get("regime", "unknown")
+            m15_trigger = mtf.get("m15", {}).get("trigger_type", "none")
             contexts.append(
                 ToolContext(
                     name="top_down_institutional_confluence",
                     content=(
-                        f"Top-Down Multi-Timeframe Confluence for {target_sym}: "
+                        f"Top-Down Multi-Timeframe Confluence for {target_sym} (Regime: {regime_name}): "
                         f"4H Macro Bias: {mtf['macro_bias_4h']} (RSI: {mtf['h4']['rsi']}, EMA200: {mtf['h4']['ema200']}). "
-                        f"1H Structure: {mtf['h1']['direction'].upper()} (RSI: {mtf['h1']['rsi']}). "
-                        f"15M Trigger: {mtf['m15']['direction'].upper()} (RSI: {mtf['m15']['rsi']}, ATR: {atr_text}). "
+                        f"1H Structure: {mtf['h1']['direction'].upper()} (RSI: {mtf['h1']['rsi']}, MACD Hist: {mtf['h1'].get('macd_histogram', 0.0)}). "
+                        f"15M Trigger: {mtf['m15']['direction'].upper()} [{m15_trigger}] (RSI: {mtf['m15']['rsi']}, ATR: {atr_text}). "
                         f"Alignment Status: {mtf['confluence_quality']} (Composite Score: {mtf['composite_score']}/100, Aligned: {mtf['is_aligned']}). "
                         f"Analysis Note: {mtf.get('rejection_reason') or 'Institutional multi-timeframe alignment confirmed'}. "
                         f"{plan_str}"
@@ -856,19 +1084,22 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
                         f"Global Trading Session: {session_info['primary_session']} "
                         f"(Active: {', '.join(session_info.get('active_sessions', []))}). "
                         f"Liquidity Rating: {session_info['liquidity_rating']}. "
+                        f"Symbol Session Gate: {'OPEN' if session_ok else f'BLOCKED ({session_block_reason})'}. "
                         f"Session Note: {session_info.get('advice') or session_info.get('note', '')}. "
                         f"Rollover Spread Warning: {session_info['is_rollover']}."
                     ),
                 )
             )
 
-            # Timeframe-specific view: if the user explicitly asks about 1H
+            # Timeframe-specific view: if the user explicitly asks about 1H or 15M
             # (or intraday), also compute the 1H-anchored intraday read so the
-            # reply can contrast "1H alone says X" vs "full swing system says Y"
-            # instead of repeating the same WAITING verdict twice.
+            # reply can contrast intraday vs full 4H-anchored swing system.
             wants_single_tf = any(
                 k in message
-                for k in ("1h", "1 hour", "one hour", "intraday", "hourly", "go short", "go long")
+                for k in (
+                    "1h", "1 hour", "one hour", "15m", "15 min", "15-min", "m15",
+                    "intraday", "hourly", "go short", "go long",
+                )
             )
             if wants_single_tf:
                 try:
@@ -877,8 +1108,8 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
                         ToolContext(
                             name="requested_timeframe_view",
                             content=(
-                                f"User asked about the lower-timeframe / 1H view for {target_sym}. "
-                                f"Intraday 1H bias: {intra.get('intraday_bias_1h')} "
+                                f"User asked about the lower-timeframe (1H/15M intraday) view for {target_sym}. "
+                                f"Intraday 1H anchor: {intra.get('intraday_bias_1h')} "
                                 f"(1H {intra['h1']['direction']}, RSI {intra['h1']['rsi']}). "
                                 f"M15 trigger: {intra['m15']['direction']} (RSI {intra['m15']['rsi']}). "
                                 f"Intraday alignment: {intra['confluence_quality']} "
@@ -887,7 +1118,7 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
                                 f"4H context (no veto in intraday mode): {intra.get('macro_bias_4h')}. "
                                 f"{intra.get('h4_contra_warning') or ''} "
                                 f"Full swing verdict for contrast: {mtf['confluence_quality']} "
-                                f"(H4 {mtf['macro_bias_4h']}, aligned={mtf['is_aligned']})."
+                                f"(H4 {mtf['macro_bias_4h']}, regime={regime_name}, aligned={mtf['is_aligned']})."
                             ),
                         )
                     )
@@ -897,37 +1128,76 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
         except Exception as exc:
             contexts.append(ToolContext(name="market_status", content=f"Market analysis for {target_sym} unavailable: {exc}"))
 
-    # Opportunity scanner for general queries about what to trade
+    # Multi-pair watchlist opportunity scanner:
+    # Triggers on explicit scan queries OR whenever the user asks for a possible trade / setup
+    # without naming a specific symbol (or when the default chart pair is conflicted/unaligned).
     scan_kws = (
         "other pair", "which pair", "what can we trade", "what else", "any setup",
         "promising to trade", "any pair", "what crypto", "what forex", "any gold",
         "best pair", "best trade", "scan all", "scan pairs", "scan the market",
+        "possible trade", "any trade", "find a trade", "find trade", "opportunity",
+        "opportunities", "trade right now", "what to trade", "setup right now",
     )
-    if any(k in message for k in scan_kws):
-        from .multi_timeframe import MultiTimeframeService
-        scan_pairs = ["EUR/USD", "GBP/USD", "XAU/USD", "BTC/USD", "ETH/USD"]
+    wants_scan = any(k in message for k in scan_kws) or (
+        not msg_sym
+        and active_mtf_aligned is False
+        and any(k in message for k in ("execute", "trade", "setup", "entry", "signal", "15 min", "15m"))
+    )
+    if wants_scan:
+        scan_mode = "intraday" if _wants_intraday_mode(message) else "swing"
+        scanned = _scan_watchlist_opportunities(mode=scan_mode)
+        tradeable_rows = [r for r in scanned if r["tradeable"]]
+        # Also run swing scan when user asked intraday so both 4H-anchored and 1H-anchored setups are visible
+        swing_bonus = []
+        if scan_mode == "intraday":
+            swing_bonus = [r for r in _scan_watchlist_opportunities(mode="swing") if r["tradeable"]]
         scan_results = []
-        for p in scan_pairs:
-            try:
-                p_mtf = MultiTimeframeService.analyze_top_down(p)
-                entry_str = f", Entry: {p_mtf['entry_price']}" if p_mtf.get('entry_price') else ""
-                sl_str = f", SL: {p_mtf['stop_loss']}" if p_mtf.get('stop_loss') else ""
-                tp_str = f", TP: {p_mtf['take_profit']}" if p_mtf.get('take_profit') else ""
-                scan_results.append(
-                    f"- {p}: 4H {p_mtf['macro_bias_4h']} | Alignment: {p_mtf['confluence_quality']} "
-                    f"({p_mtf['composite_score']}/100) | Side: {(p_mtf['suggested_side'] or 'HOLD').upper()}"
-                    f"{entry_str}{sl_str}{tp_str}"
+        active_broker = OrderExecutionService.get_active_broker()
+        unit_lbl = "lot" if active_broker == "mt5" else "units"
+        for r in scanned:
+            size_str = ""
+            if r["tradeable"] and r.get("entry_price") and r.get("stop_loss") and r.get("suggested_side"):
+                dyn_qty = RiskManager.calculate_position_size(
+                    symbol=r["symbol"],
+                    side=r["suggested_side"],
+                    current_price=float(r["entry_price"]),
+                    stop_loss=r["stop_loss"],
                 )
-            except Exception:
-                pass
+                size_str = f", Size: {dyn_qty} {unit_lbl}"
+            entry_str = f", Entry: {r['entry_price']}" if r.get("entry_price") else ""
+            sl_str = f", SL: {r['stop_loss']}" if r.get("stop_loss") else ""
+            tp_str = f", TP: {r['take_profit']}" if r.get("take_profit") else ""
+            anchor_label = f"1H-Bias {r['intraday_bias_1h']}" if scan_mode == "intraday" and r.get("intraday_bias_1h") else f"4H {r['macro_bias_4h']} ({r['regime']})"
+            scan_results.append(
+                f"- {r['symbol']} [{r['status']} / {scan_mode.upper()}]: {anchor_label} | "
+                f"4H {r['macro_bias_4h']} | 1H {(r['h1_direction'] or 'neutral').upper()} | "
+                f"15M {(r['m15_direction'] or 'neutral').upper()} ({r['m15_trigger']}) | "
+                f"Score: {r['score']}/100 | Side: {(r['suggested_side'] or 'HOLD').upper()}"
+                f"{entry_str}{sl_str}{tp_str}{size_str}"
+            )
+        for r in swing_bonus:
+            if not any(t["symbol"] == r["symbol"] for t in tradeable_rows):
+                scan_results.insert(
+                    0,
+                    f"- {r['symbol']} [TRADEABLE / SWING 4H+1H+15M]: 4H {r['macro_bias_4h']} ({r['regime']}) | "
+                    f"1H {(r['h1_direction'] or 'neutral').upper()} | 15M {(r['m15_direction'] or 'neutral').upper()} | "
+                    f"Score: {r['score']}/100 | Side: {(r['suggested_side'] or 'HOLD').upper()}, "
+                    f"Entry: {r['entry_price']}, SL: {r['stop_loss']}, TP: {r['take_profit']}"
+                )
+        all_tradeable = tradeable_rows + [r for r in swing_bonus if not any(t["symbol"] == r["symbol"] for t in tradeable_rows)]
         if scan_results:
+            headline = (
+                f"TOP TRADEABLE SETUP ({all_tradeable[0]['mode'].upper()}): {all_tradeable[0]['symbol']} {all_tradeable[0]['suggested_side'].upper()} "
+                f"(Score {all_tradeable[0]['score']}/100, {len(all_tradeable)} of {len(scanned)} pairs aligned)."
+                if all_tradeable
+                else f"ZERO TRADEABLE SETUPS across all {len(scanned)} watched pairs right now ({scan_mode} mode)."
+            )
             contexts.append(
                 ToolContext(
                     name="market_scanner_overview",
                     content=(
-                        "Multi-Pair Opportunity Scanner (Exness MT5 Active Instruments — Forex + Gold + Crypto):\n"
+                        f"Full Watchlist Opportunity Scan ({scan_mode.upper()} mode) — {headline}\n"
                         + "\n".join(scan_results)
-                        + "\n\nBroker Note: EUR/USD, GBP/USD, XAU/USD, BTC/USD, ETH/USD are actively tradable 24/7 on this Exness MT5 Demo server. SOL, XRP, LTC have weekend broker restrictions (trade_mode=0)."
                     ),
                 )
             )
@@ -1019,9 +1289,18 @@ def _fallback_reply(contexts: list[ToolContext], user_message: str) -> str:
 
     quote_ctx = next((c.content for c in contexts if c.name == "forex_market_quote"), None)
     mtf_ctx = next((c.content for c in contexts if c.name == "top_down_institutional_confluence"), None)
+    scan_ctx = next((c.content for c in contexts if c.name == "market_scanner_overview"), None)
     news_ctx = next((c.content for c in contexts if c.name == "economic_news_shield"), None)
     session_ctx = next((c.content for c in contexts if c.name == "session_liquidity_clock"), None)
     broker_ctx = next((c.content for c in contexts if c.name == "active_broker_and_account"), None)
+
+    if scan_ctx:
+        return (
+            f"### Watchlist Opportunity Scan\n\n"
+            f"{scan_ctx}\n\n"
+            f"**Guardrails:** {(news_ctx or 'News Shield Clear')[:160]} | "
+            f"{(session_ctx or 'Standard session')[:160]}"
+        )
 
     if mtf_ctx:
         # Concise fallback (used only when Gemini is unreachable). Do not echo
@@ -1058,16 +1337,16 @@ def _system_prompt_for_contexts(contexts: list[ToolContext]) -> str:
         "When analyzing any currency or crypto pair for a potential trade:\n"
         "- Synthesize ONCE in professional Markdown. Do NOT repeat the tool blocks verbatim — "
         "the UI already shows raw tool data separately. State each number only once.\n"
-        "- Present 4 concise sections (keep the whole reply under ~220 words unless the user asks for detail):\n"
-        "  1. **Market Snapshot & Session**: Bid/Ask, Spread, session — one line.\n"
-        "  2. **Top-Down Confluence (4H -> 1H -> 15M)**: bias per timeframe + aligned or why blocked — two sentences max.\n"
-        "  3. **Institutional Guardrails**: News Shield + rollover — one line.\n"
-        "  4. **Actionable Trading Plan**: YES or NO verdict with side/entry/SL/TP/size only if YES.\n"
-        "- If a `requested_timeframe_view` context is present, the user asked about a single timeframe. "
-        "Lead with that timeframe's signal (e.g. '1H alone is SHORT'), then contrast with the full swing gate "
-        "(e.g. 'but the swing system stands down because M15 is neutral'). Never give the identical "
-        "WAITING paragraph twice — explain the difference and what would change your mind (e.g. 'M15 close "
-        "with RSI turning down through 50').\n"
+        "- Present 4 concise sections (keep the whole reply under ~240 words unless the user asks for detail):\n"
+        "  1. **Market Snapshot & Session**: Quote source (live MT5 vs fallback), Bid/Ask, Spread, session — one line.\n"
+        "  2. **Top-Down Confluence (4H -> 1H -> 15M)**: Always report ALL THREE timeframes (4H bias + regime, 1H structure + RSI, 15M trigger type + RSI) and whether aligned or why blocked.\n"
+        "  3. **Institutional Guardrails**: News Shield + rollover + session gate — one line.\n"
+        "  4. **Actionable Trading Plan**: YES or NO verdict with exact side/entry/SL/TP/dynamic risk-sized qty only if YES.\n"
+        "- If a `market_scanner_overview` context is present, ALWAYS summarize the full watchlist scan: lead with the top TRADEABLE pair(s) (side, entry, SL, TP, risk-sized qty), or explicitly confirm that 0 of N watched pairs are aligned right now and briefly note the closest WATCH/PENDING pair.\n"
+        "- If a `requested_timeframe_view` context is present, the user asked about a lower timeframe (1H or 15M). "
+        "Lead with that timeframe's signal (e.g. '15M/1H intraday view is LONG'), then contrast with the full 4H-anchored swing gate "
+        "(e.g. 'but the swing system stands down because 4H is bearish/ranging'). Never repeat the identical "
+        "WAITING paragraph twice — explain what would flip the setup.\n"
         "- Vary your phrasing across turns; do not reuse the previous reply's sentences.\n"
         "- Conclude with a clear instruction on how to execute: e.g. 'To execute this trade immediately on your Exness MT5 demo account, simply type: **\"execute trade\"** or **\"buy 0.01 ETH/USD\"**.'\n\n"
         "If an order execution was just performed (see order_execution_result context):\n"

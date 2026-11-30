@@ -80,11 +80,11 @@ export function PaperTradingPage() {
 
       {/* Positions & Order Submission Grid */}
       <div className="grid gap-6 xl:grid-cols-[1.2fr_0.8fr]">
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           <PositionsTable positions={positions} isLoading={positionsQuery.isLoading} />
           <RiskGuardrailCard />
         </div>
-        <div>
+        <div className="min-w-0">
           <OrderFormPanel initialSymbol={symbol} />
         </div>
       </div>

@@ -271,17 +271,23 @@ class TradeMonitorService:
                 new_sl = None
                 new_tp = take_profit or matching_mt5.get("take_profit")
 
+                existing_sl = matching_mt5.get("stop_loss")
                 if protect_type == "trailing_stop":
                     pct = trail_percent or 5.0
                     if side in ("buy", "long"):
-                        new_sl = round(current_px * (1.0 - (pct / 100.0)), decimals)
+                        candidate = round(current_px * (1.0 - (pct / 100.0)), decimals)
+                        # Monotonic ratchet: never widen an existing tighter stop-loss
+                        new_sl = max(candidate, float(existing_sl)) if existing_sl else candidate
                     else:
-                        new_sl = round(current_px * (1.0 + (pct / 100.0)), decimals)
+                        candidate = round(current_px * (1.0 + (pct / 100.0)), decimals)
+                        new_sl = min(candidate, float(existing_sl)) if existing_sl else candidate
                 elif protect_type == "breakeven":
                     if side in ("buy", "long"):
-                        new_sl = round(avg_entry * 1.0005, decimals)
+                        candidate = round(avg_entry * 1.0005, decimals)
+                        new_sl = max(candidate, float(existing_sl)) if existing_sl else candidate
                     else:
-                        new_sl = round(avg_entry * 0.9995, decimals)
+                        candidate = round(avg_entry * 0.9995, decimals)
+                        new_sl = min(candidate, float(existing_sl)) if existing_sl else candidate
                 elif protect_type in ("stop_loss", "bracket") or stop_loss:
                     new_sl = stop_loss
 
@@ -605,31 +611,51 @@ class TradeMonitorService:
             if entry_px <= 0 or curr_px <= 0:
                 continue
 
-            # Find open TradeLog to get original initial stop-loss distance
+            # Find open TradeLog to preserve immutable initial_stop_loss for accurate 1R math
             trade_log = (
                 TradeLog.objects.filter(symbol=disp_sym, status="open")
                 .order_by("-created_at")
                 .first()
             )
-            ref_sl = float(pos_sl) if pos_sl else (float(trade_log.stop_loss) if (trade_log and trade_log.stop_loss) else 0.0)
-            if ref_sl <= 0:
+            current_sl = float(pos_sl) if pos_sl else (float(trade_log.stop_loss) if (trade_log and trade_log.stop_loss) else 0.0)
+            initial_sl = (
+                float(trade_log.initial_stop_loss)
+                if (trade_log and trade_log.initial_stop_loss)
+                else current_sl
+            )
+            if initial_sl <= 0:
                 skipped.append({"symbol": disp_sym, "reason": "no_stop_loss_reference"})
                 continue
 
-            # Check if stop-loss is already at or above breakeven
-            if is_long and ref_sl >= entry_px:
-                skipped.append({"symbol": disp_sym, "reason": "already_at_breakeven"})
-                continue
-            if not is_long and ref_sl <= entry_px:
-                skipped.append({"symbol": disp_sym, "reason": "already_at_breakeven"})
-                continue
-
-            sl_dist = abs(entry_px - ref_sl)
+            sl_dist = abs(entry_px - initial_sl)
             if sl_dist <= 0:
                 continue
 
             favorable_move = (curr_px - entry_px) if is_long else (entry_px - curr_px)
             current_r = favorable_move / sl_dist
+
+            # Check if stop-loss is already at or above breakeven
+            already_be = (is_long and current_sl >= entry_px) or (not is_long and 0 < current_sl <= entry_px)
+            if already_be:
+                # Optional monotonic trailing ratchet once position exceeds +1.5R
+                if current_r >= max(breakeven_trigger_r + 0.5, 1.5):
+                    trail_target = (curr_px - sl_dist * 0.75) if is_long else (curr_px + sl_dist * 0.75)
+                    improves_sl = (is_long and trail_target > current_sl) or (not is_long and trail_target < current_sl)
+                    if improves_sl:
+                        res = cls.apply_protection(disp_sym, protect_type="stop_loss", stop_loss=trail_target)
+                        if res.get("success") and trade_log:
+                            trade_log.stop_loss = float(trail_target)
+                            trade_log.save(update_fields=["stop_loss", "updated_at"])
+                            promoted.append({
+                                "symbol": disp_sym,
+                                "side": side,
+                                "action": "trailing_ratchet",
+                                "current_r": round(current_r, 2),
+                                "new_stop_loss": trail_target,
+                            })
+                            continue
+                skipped.append({"symbol": disp_sym, "reason": "already_at_breakeven"})
+                continue
 
             if current_r >= breakeven_trigger_r:
                 res = cls.apply_protection(disp_sym, protect_type="breakeven")
@@ -639,8 +665,12 @@ class TradeMonitorService:
                     if placed:
                         new_sl = placed[0].get("stop_price")
                     if trade_log and new_sl:
+                        update_fields = ["stop_loss", "updated_at"]
+                        if trade_log.initial_stop_loss is None:
+                            trade_log.initial_stop_loss = initial_sl
+                            update_fields.append("initial_stop_loss")
                         trade_log.stop_loss = float(new_sl)
-                        trade_log.save(update_fields=["stop_loss", "updated_at"])
+                        trade_log.save(update_fields=update_fields)
                     promoted.append({
                         "symbol": disp_sym,
                         "side": side,

@@ -125,7 +125,7 @@ export function MarketDataPage() {
 
       {/* Main Chart and Side Order Panel */}
       <div className="grid gap-6 xl:grid-cols-[1.3fr_0.7fr]">
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           {/* Candlestick Chart */}
           <div className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5 backdrop-blur">
             <CandlestickChart data={candles} />
@@ -181,7 +181,7 @@ export function MarketDataPage() {
         </div>
 
         {/* Right Column: Order Form & AI Chat */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           <OrderFormPanel initialSymbol={symbol} />
 
           {/* AI Market Conversation */}

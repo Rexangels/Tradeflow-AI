@@ -147,7 +147,7 @@ export function MarkdownRenderer({ content, className = "" }: MarkdownRendererPr
   };
 
   return (
-    <div className={`markdown-body ${className}`}>
+    <div className={`markdown-body min-w-0 max-w-full break-words ${className}`}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {content}
       </ReactMarkdown>

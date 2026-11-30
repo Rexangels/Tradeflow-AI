@@ -350,6 +350,14 @@ def evaluate_swing_alignment(macro_bias: str, h1_direction: str, m15_direction: 
                 "score": 35.0,
                 "rejection": "COUNTER-TREND TRAP: M15 Short contradicts H4 Bullish trend. Longs only.",
             }
+        if m15_direction == "long":
+            return {
+                "is_aligned": False,
+                "side": None,
+                "quality": "WAITING",
+                "score": 55.0,
+                "rejection": "WAITING FOR 1H CONFIRMATION: H4 Bullish and M15 triggered Long, but 1H momentum is still bearish.",
+            }
         return {
             "is_aligned": False,
             "side": None,
@@ -373,6 +381,14 @@ def evaluate_swing_alignment(macro_bias: str, h1_direction: str, m15_direction: 
                 "quality": "CONFLICTED",
                 "score": 35.0,
                 "rejection": "COUNTER-TREND TRAP: M15 Long contradicts H4 Bearish trend. Shorts only.",
+            }
+        if m15_direction == "short":
+            return {
+                "is_aligned": False,
+                "side": None,
+                "quality": "WAITING",
+                "score": 55.0,
+                "rejection": "WAITING FOR 1H CONFIRMATION: H4 Bearish and M15 triggered Short, but 1H momentum is still bullish.",
             }
         return {
             "is_aligned": False,

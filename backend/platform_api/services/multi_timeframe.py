@@ -134,7 +134,7 @@ class MultiTimeframeService:
 
         m15_trigger = m15_analysis.get("trigger_type", "none")
 
-        # Hard regime veto on abnormal volatility expansion
+        # Hard regime veto on abnormal volatility expansion or non-trending chop (parity with regime.py & backtester)
         if regime_info and regime_info.get("regime") == "volatility_expansion":
             is_aligned = False
             suggested_side = None
@@ -143,6 +143,15 @@ class MultiTimeframeService:
             rejection_reason = (
                 "VOLATILITY EXPANSION VETO: H4 ATR spiked into top decile (>1.5x median). "
                 "Stop distances are unreliable; stand down until volatility normalizes."
+            )
+        elif regime_info and regime_info.get("regime") == "ranging" and is_aligned:
+            is_aligned = False
+            suggested_side = None
+            confluence_quality = "RANGING"
+            composite_score = 42.0
+            rejection_reason = (
+                "REGIME CHOP VETO: H4 EMA50 slope and ADX-proxy indicate ranging/chop. "
+                "Trend-breakout entries paused until directional momentum returns."
             )
         elif is_aligned and m15_trigger in ("pullback_rejection", "donchian_breakout"):
             # Reward structured pullback-to-value or range-breakout entries over late momentum

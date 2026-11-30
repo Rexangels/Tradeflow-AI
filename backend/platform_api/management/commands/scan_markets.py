@@ -24,16 +24,24 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--symbols", default="", help="Comma-separated symbols (default: watched + universe).")
         parser.add_argument("--auto-trade", action="store_true", help="Execute TRADEABLE flips (default: alert only).")
+        parser.add_argument("--mode", choices=("swing", "intraday"), default="swing", help="Alignment mode: swing (4H+1H+15M) or intraday (1H+15M).")
 
     def handle(self, *args, **options):
         from platform_api.services.alignment_scanner import DEFAULT_SCAN_UNIVERSE
         from platform_api.services.economic_calendar import EconomicCalendarService
         from platform_api.services.multi_timeframe import MultiTimeframeService
         from platform_api.services.order_execution import OrderExecutionService
+        from platform_api.services.risk_manager import RiskManager
         from platform_api.services.session_filter import SessionFilterService
         from platform_api.services.trade_monitor import TradeMonitorService
 
-        # 0. Protect any open trades that have reached +1.0R excursion with Breakeven stop
+        # 0. Reconcile any broker-closed MT5 trades first so daily-loss circuit breaker is accurate
+        try:
+            OrderExecutionService.sync_closed_mt5_trade_logs()
+        except Exception:
+            pass
+
+        # 0b. Protect any open trades that have reached +1.0R excursion with Breakeven stop
         be_report = TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.0)
         if be_report.get("promoted_to_breakeven"):
             self.stdout.write(
@@ -80,19 +88,35 @@ class Command(BaseCommand):
                 owner=user, name="Scan Bot", type="custom", reward_style="balanced",
                 risk_tolerance=0.4, holding_behavior="swing", strategies=[],
             )
+        scan_mode = str(options.get("mode") or "swing").lower()
+        from platform_api.services.market_data import normalize_symbol
+        open_norm_symbols: set[str] = set()
+        if options.get("auto_trade"):
+            try:
+                open_norm_symbols = {
+                    normalize_symbol(p.get("symbol", ""))
+                    for p in OrderExecutionService.get_open_positions()
+                    if p.get("symbol")
+                }
+            except Exception:
+                open_norm_symbols = set()
+
         flips: list[str] = []
 
         for sym in universe:
             try:
-                mtf = MultiTimeframeService.analyze_top_down(sym)
+                mtf = MultiTimeframeService.analyze_top_down(sym, mode=scan_mode)
             except Exception as exc:
                 self.stdout.write(f"{sym}: scan failed ({exc})")
                 continue
             blocked, reason, _ = EconomicCalendarService.is_news_blocked(sym)
-            aligned = bool(mtf["is_aligned"]) and not blocked and session.get("favorable_for_trading", True)
-            prev = bool(state.get(sym, {}).get("aligned", False))
-            state[sym] = {
+            session_ok, _session_reason = SessionFilterService.is_symbol_tradeable_in_session(sym, session)
+            aligned = bool(mtf["is_aligned"]) and not blocked and session_ok
+            state_key = sym if scan_mode == "swing" else f"{scan_mode}:{sym}"
+            prev = bool(state.get(state_key, {}).get("aligned", False))
+            state[state_key] = {
                 "aligned": aligned,
+                "mode": scan_mode,
                 "quality": mtf["confluence_quality"],
                 "side": mtf["suggested_side"],
                 "checked_at": timezone.now().isoformat(),
@@ -102,16 +126,17 @@ class Command(BaseCommand):
                 sig = AISignal.objects.create(
                     agent=agent,
                     symbol=sym,
-                    timeframe="4h+1h+15m",
+                    timeframe="4h+1h+15m" if scan_mode == "swing" else "1h+15m",
                     direction=direction,
                     confidence=float(mtf["composite_score"]) / 100.0,
                     reasoning=(
-                        f"SCAN FLIP {sym}: {mtf['macro_bias_4h']} {mtf['confluence_quality']} "
+                        f"SCAN FLIP ({scan_mode.upper()}) {sym}: {mtf['macro_bias_4h']} {mtf['confluence_quality']} "
                         f"{mtf['composite_score']}/100 side={mtf['suggested_side']} "
                         f"entry={mtf['entry_price']} SL={mtf['stop_loss']} TP={mtf['take_profit']} "
                         f"session={session['primary_session']} news=CLEAR"
                     ),
                     indicators={
+                        "mode": scan_mode,
                         "macro_bias_4h": mtf["macro_bias_4h"],
                         "confluence_quality": mtf["confluence_quality"],
                         "composite_score": mtf["composite_score"],
@@ -124,18 +149,28 @@ class Command(BaseCommand):
                 )
                 flips.append(f"{sym} {direction} ({mtf['composite_score']}) id={sig.id}")
                 if options.get("auto_trade") and mtf["composite_score"] >= 65:
-                    active_broker = OrderExecutionService.get_active_broker()
-                    order_qty = 0.01 if active_broker == "mt5" else 1000.0
-                    OrderExecutionService.execute_order(
+                    norm_sym = normalize_symbol(sym)
+                    if norm_sym in open_norm_symbols:
+                        self.stdout.write(f"{sym}: skipped auto-trade (position already open — duplicate guard).")
+                        continue
+                    order_qty = RiskManager.calculate_position_size(
+                        symbol=sym,
+                        side=mtf["suggested_side"],
+                        current_price=float(mtf["entry_price"] or 0.0),
+                        stop_loss=mtf["stop_loss"],
+                    )
+                    exec_res = OrderExecutionService.execute_order(
                         symbol=sym,
                         side=mtf["suggested_side"],
                         qty=order_qty,
                         stop_loss=mtf["stop_loss"],
                         take_profit=mtf["take_profit"],
                         agent=agent,
-                        ai_reasoning=f"scan_markets auto-trade flip {mtf['confluence_quality']}",
+                        ai_reasoning=f"scan_markets ({scan_mode}) auto-trade flip {mtf['confluence_quality']}",
                         signal_id=str(sig.id),
                     )
+                    if exec_res.get("success"):
+                        open_norm_symbols.add(norm_sym)
             elif blocked and mtf["is_aligned"]:
                 self.stdout.write(f"{sym}: aligned but news-blocked ({reason})")
 

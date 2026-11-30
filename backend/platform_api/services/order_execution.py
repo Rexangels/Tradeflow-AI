@@ -153,7 +153,20 @@ class OrderExecutionService:
                 "success": False,
                 "error": "Order rejected: current market data is synthetic demo data, not a broker/provider quote.",
             }
-        curr_price = limit_price or float(market_candles[-1]["close"])
+        # Use live broker bid/ask quote for risk & R:R evaluation so stale 1m candle
+        # closes never cause phantom R:R mismatches against MT5 fill prices.
+        curr_price = limit_price
+        if curr_price is None:
+            try:
+                from .market_data import get_forex_quote
+                live_q = get_forex_quote(disp_sym)
+                live_px = live_q.get("ask") if side.lower() == "buy" else live_q.get("bid")
+                if live_px and float(live_px) > 0:
+                    curr_price = float(live_px)
+            except Exception:
+                curr_price = None
+        if curr_price is None:
+            curr_price = float(market_candles[-1]["close"])
 
         # 1b. Journal snapshot (best-effort, never blocks the order).
         journal = cls._journal_snapshot(disp_sym)
@@ -187,19 +200,25 @@ class OrderExecutionService:
         if cls.get_active_broker() == "mt5":
             from .mt5_client import get_mt5_client
             mt5_client = get_mt5_client()
+            mt5_overview = mt5_client.get_account_overview()
+            is_cent = bool(mt5_overview.get("isCentAccount", False))
+            mt5_mode = "mt5_live" if mt5_overview.get("mode") == "live" else "mt5_demo"
+            lot_unit_multiplier = 1000.0 if is_cent else 100000.0
             is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
             if is_crypto:
                 vol = round(qty, 2)
                 logged_qty = vol
             elif qty <= 10.0:
                 vol = round(qty, 2)
-                logged_qty = vol * 100000.0
+                logged_qty = vol * lot_unit_multiplier
             else:
-                vol = round(qty / 100000.0, 2)
+                vol = round(qty / lot_unit_multiplier, 2)
                 logged_qty = qty
 
             if vol < 0.01:
                 vol = 0.01
+                if not is_crypto:
+                    logged_qty = vol * lot_unit_multiplier
             mt5_res = mt5_client.execute_order(
                 symbol=disp_sym,
                 side=side,
@@ -211,7 +230,7 @@ class OrderExecutionService:
             if not mt5_res.get("success"):
                 return {
                     "success": False,
-                    "broker": "MetaTrader 5 (Exness Demo)",
+                    "broker": f"MetaTrader 5 ({mt5_overview.get('brokerName', 'Exness')})",
                     "error": mt5_res.get("error", "MT5 execution failed"),
                     "risk_assessment": assessment,
                 }
@@ -224,11 +243,12 @@ class OrderExecutionService:
                 side=side.lower(),
                 qty=logged_qty,
                 entry_price=fill_price,
+                initial_stop_loss=stop_loss,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 status="open",
                 ai_reasoning=ai_reasoning or assessment.get("reason", ""),
-                mode="mt5_demo",
+                mode=mt5_mode,
                 strategy_version=strategy_version,
                 regime=journal.get("regime", ""),
                 votes=journal.get("votes", {}),
@@ -239,14 +259,14 @@ class OrderExecutionService:
             cls._link_signal(signal_id, trade_log)
             return {
                 "success": True,
-                "broker": "MetaTrader 5 (Exness Demo)",
+                "broker": f"MetaTrader 5 ({mt5_overview.get('brokerName', 'Exness')})",
                 "order_id": f"MT5-{ticket}",
                 "ticket": ticket,
                 "volume": vol,
                 "trade_log_id": str(trade_log.id),
                 "symbol": disp_sym,
                 "side": side,
-                "qty": vol * 100000.0,
+                "qty": logged_qty,
                 "entry_price": fill_price,
                 "status": "filled",
                 "stop_loss": stop_loss,
@@ -257,7 +277,7 @@ class OrderExecutionService:
 
         client = get_alpaca_client()
 
-        # Submit to Alpaca
+        # Submit to Alpaca (fail closed if protective SL/TP bracket is rejected)
         try:
             alpaca_response = client.place_order(
                 symbol=disp_sym,
@@ -270,8 +290,15 @@ class OrderExecutionService:
                 take_profit_price=take_profit,
             )
         except AlpacaAPIError as exc:
-            # Fallback handling: in case of non-bracket allowed asset or pair formatting
-            logger.warning(f"Primary order submission failed: {exc}. Retrying standard market/limit order...")
+            require_sl = bool(RiskManager.get_rule_value("require_stop_loss", True))
+            if (stop_loss is not None or require_sl) and not bypass_risk:
+                logger.error("Alpaca bracket order rejected; refusing naked fallback: %s", exc)
+                return {
+                    "success": False,
+                    "error": f"Order rejected by broker (refusing unprotected fallback without stop-loss): {exc}",
+                    "risk_assessment": assessment,
+                }
+            logger.warning("Primary order submission failed (bypass_risk/no-SL): %s. Retrying plain order...", exc)
             try:
                 alpaca_response = client.place_order(
                     symbol=disp_sym,
@@ -301,6 +328,7 @@ class OrderExecutionService:
             side=side.lower(),
             qty=qty,
             entry_price=fill_price,
+            initial_stop_loss=stop_loss,
             stop_loss=stop_loss,
             take_profit=take_profit,
             status="open" if status in {"filled", "partially_filled", "new", "accepted", "submitted"} else status,
@@ -363,9 +391,10 @@ class OrderExecutionService:
         try:
             from .market_data import get_candles, normalize_symbol
 
-            if not trade.entry_price or not trade.stop_loss:
+            ref_sl = trade.initial_stop_loss if trade.initial_stop_loss is not None else trade.stop_loss
+            if not trade.entry_price or not ref_sl:
                 return {}
-            sl_dist = abs(trade.entry_price - trade.stop_loss)
+            sl_dist = abs(trade.entry_price - ref_sl)
             if sl_dist <= 0:
                 return {}
             candles = get_candles(normalize_symbol(trade.symbol), timeframe="1h", limit=500)
@@ -457,8 +486,6 @@ class OrderExecutionService:
                     if clean_sym in pos_sym or pos_sym in clean_sym or pos_sym in (disp_sym, symbol.upper()):
                         target_ticket = p["ticket"]
                         break
-            if not target_ticket and positions:
-                target_ticket = positions[0]["ticket"]
 
             if target_ticket:
                 close_res = mt5_client.close_position(target_ticket)
@@ -582,6 +609,7 @@ class OrderExecutionService:
                 "qty": t.qty,
                 "entry_price": t.entry_price,
                 "exit_price": t.exit_price,
+                "initial_stop_loss": t.initial_stop_loss,
                 "stop_loss": t.stop_loss,
                 "take_profit": t.take_profit,
                 "realized_pnl": t.realized_pnl,
@@ -628,7 +656,7 @@ class OrderExecutionService:
             if position_id is not None
         }
         synced = 0
-        for trade in TradeLog.objects.filter(mode="mt5_demo", status="open"):
+        for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"), status="open"):
             try:
                 ticket = int((trade.alpaca_order_id or "").removeprefix("MT5-"))
             except (TypeError, ValueError):

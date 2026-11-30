@@ -107,4 +107,33 @@ class SessionFilterService:
             "advice": advice,
             "is_london_ny_overlap": is_london_ny_overlap,
             "is_rollover": is_rollover,
+            "is_weekend": False,
         }
+
+    @classmethod
+    def is_symbol_tradeable_in_session(
+        cls, symbol: str, session_info: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None]:
+        """Asset-aware session gate: FX/equities blocked on weekends & rollover; Crypto 24/7."""
+        info = session_info or cls.get_current_session_info()
+        clean = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
+        is_crypto = any(
+            clean.startswith(c)
+            for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")
+        )
+        if info.get("is_weekend") and not is_crypto:
+            return (
+                False,
+                f"Session Guardrail: Traditional FX/equity market is closed for the weekend ({info.get('current_utc_time', 'UTC')}). Only 24/7 crypto pairs are tradeable.",
+            )
+        if info.get("is_rollover") and not is_crypto:
+            return (
+                False,
+                f"Session Guardrail: Bank Rollover / Off-Hours ({info.get('current_utc_time', 'UTC')}). Interbank spreads widen significantly; new FX orders paused.",
+            )
+        if not info.get("favorable_for_trading", True) and not is_crypto:
+            return (
+                False,
+                f"Session Guardrail: Low-liquidity session ({info.get('primary_session', 'Off-Hours')}).",
+            )
+        return True, None

@@ -1,15 +1,37 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Compass,
+  FlaskConical,
+  Play,
+  Rocket,
+  ShieldAlert,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+} from "lucide-react";
 
 import { CandlestickChart } from "../components/CandlestickChart";
-import { MetricCard } from "../components/ui/metric-card";
+import { MarkdownRenderer } from "../components/ui/MarkdownRenderer";
 import { api } from "../lib/api";
+import { api, type StrategyScreenerResponse } from "../lib/api";
 import { queryClient } from "../lib/query-client";
 import { useWorkspaceStore } from "../stores/workspace-store";
-import type { AgentConfig, BacktestMetrics, BacktestModelAnalysis, BacktestWalkForward, ExecutedTrade } from "../shared";
+import type {
+  BacktestMetrics,
+  BacktestWalkForward,
+  EquityPoint,
+  ExecutedTrade,
+} from "../shared";
 
-const BACKTEST_CANDLE_LIMIT = 500;
-const DEFAULT_BACKTEST_BRIEF = "Give me an operator brief for this run: verdict, why it happened, and the next tests worth running.";
+const DEFAULT_BACKTEST_BRIEF =
+  "Give me a plain-English verdict on this backtest: should I trade this pair with the Auto-Bot, which setup triggers worked or failed, and what single change should I test next?";
+
+type BacktestTab = "overview" | "replay" | "stress" | "ai";
 
 type BacktestAssistantRequest = {
   message: string;
@@ -18,17 +40,101 @@ type BacktestAssistantRequest = {
   playbackIndex?: number;
 };
 
+type TriggerRow = {
+  trades: number;
+  wins: number;
+  netProfit: number;
+  winRatePct: number;
+};
+
+type DiagnosticsBag = {
+  parityMode?: string;
+  triggerBreakdown?: Record<string, TriggerRow>;
+  monteCarlo?: {
+    available?: boolean;
+    paths?: number;
+    medianProfit?: number;
+    p5Profit?: number;
+    probProfitable?: number;
+    note?: string;
+  };
+  excursion?: {
+    avgMfeR?: number;
+    avgMaeR?: number;
+    winnersThatWentMinus1R?: number;
+    losersThatReachedPlus1R?: number;
+    count?: number;
+  };
+  sensitivity?: {
+    available?: boolean;
+    fragile?: boolean;
+    note?: string;
+    rows?: Array<{
+      atrStopMultiplier: number;
+      rewardRiskMultiple: number;
+      totalReturnPct?: number;
+      totalTrades?: number;
+      profitFactor?: number;
+      maxDrawdownPct?: number;
+      error?: string;
+    }>;
+  };
+};
+
+function isCryptoSymbol(sym: string): boolean {
+  const clean = sym.replace(/[^A-Z]/gi, "").toUpperCase();
+  return ["BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"].some((c) => clean.startsWith(c));
+}
+
+function isForexSymbol(sym: string): boolean {
+  const clean = sym.replace(/[^A-Z]/gi, "").toUpperCase();
+  return clean.length === 6 && !isCryptoSymbol(sym);
+}
+
+function formatAssetPrice(price: number, symbol: string): string {
+  const upper = symbol.toUpperCase();
+  if (isCryptoSymbol(symbol) || price >= 500) {
+    return `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+  if (upper.includes("JPY")) {
+    return price.toFixed(3);
+  }
+  return price.toFixed(5);
+}
+
+function formatMoney(value: number): string {
+  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+  return `${sign}$${Math.abs(value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
 export function BacktestsPage() {
-  const { symbol, timeframe, selectedAgent, latestBacktest, setLatestBacktest, setSelectedAgent } = useWorkspaceStore();
-  const [playbackIndex, setPlaybackIndex] = useState(BACKTEST_CANDLE_LIMIT - 1);
+  const { symbol, timeframe, selectedAgent, latestBacktest, setLatestBacktest, setSelectedAgent } =
+  const { symbol, timeframe, selectedAgent, latestBacktest, setSymbol, setLatestBacktest, setSelectedAgent } =
+    useWorkspaceStore();
+
+  // Editable backtest configuration (defaults tailored to realistic FX vs Crypto costs)
+  const [startingBalance, setStartingBalance] = useState(500);
+  const [riskPctInput, setRiskPctInput] = useState(1.0); // percent (e.g. 1.0 = 1%)
+  const [rrMultiple, setRrMultiple] = useState(2.0);
+  const [atrStopMult, setAtrStopMult] = useState(1.5);
+  const [candleLimit, setCandleLimit] = useState(1500);
+  const [breakevenAt1R, setBreakevenAt1R] = useState(true);
+  const [sessionFilter, setSessionFilter] = useState<"london_ny" | "all">("london_ny");
+  const [screenerResult, setScreenerResult] = useState<StrategyScreenerResponse | null>(null);
+  const [promoteFeedback, setPromoteFeedback] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<BacktestTab>("overview");
+  const [playbackIndex, setPlaybackIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [backtestMessage, setBacktestMessage] = useState(DEFAULT_BACKTEST_BRIEF);
   const [backtestThreadId, setBacktestThreadId] = useState<string | undefined>(undefined);
   const [selectedReplayTradeId, setSelectedReplayTradeId] = useState<string | null>(null);
+
   const agentsQuery = useQuery({ queryKey: ["agents"], queryFn: api.getAgents });
+  const recentBacktestsQuery = useQuery({ queryKey: ["backtests"], queryFn: api.getBacktests });
   const candlesQuery = useQuery({
-    queryKey: ["candles", symbol, timeframe, BACKTEST_CANDLE_LIMIT],
-    queryFn: () => api.getCandles(symbol, timeframe, BACKTEST_CANDLE_LIMIT),
+    queryKey: ["candles", symbol, timeframe, candleLimit],
+    queryFn: () => api.getCandles(symbol, timeframe, candleLimit),
   });
 
   useEffect(() => {
@@ -44,7 +150,6 @@ export function BacktestsPage() {
       setIsPlaying(false);
       return;
     }
-
     setPlaybackIndex(candleCount - 1);
     setIsPlaying(false);
   }, [candlesQuery.data, latestBacktest?.id]);
@@ -56,27 +161,28 @@ export function BacktestsPage() {
   }, [latestBacktest?.id]);
 
   useEffect(() => {
-    if (!isPlaying) {
-      return;
-    }
-
+    if (!isPlaying) return;
     const candleCount = candlesQuery.data?.length ?? 0;
     if (candleCount === 0 || playbackIndex >= candleCount - 1) {
       setIsPlaying(false);
       return;
     }
-
     const timer = window.setTimeout(() => {
       setPlaybackIndex((current) => Math.min(candleCount - 1, current + 1));
     }, 450);
-
     return () => window.clearTimeout(timer);
   }, [candlesQuery.data, isPlaying, playbackIndex]);
+
+  const isFx = isForexSymbol(symbol);
+  // Realistic execution costs: Exness Standard FX is spread-only (0% commission) + ~1 pip slippage;
+  // Crypto exchanges charge ~0.10% maker/taker fee + 0.05% slippage.
+  const effectiveFeeRate = isFx ? 0.0 : 0.001;
+  const effectiveSlippageRate = isFx ? 0.0001 : 0.0005;
 
   const runBacktestMutation = useMutation({
     mutationFn: async () => {
       if (!selectedAgent) {
-        throw new Error("Select or create an agent first.");
+        throw new Error("Select an agent first.");
       }
       const { id, createdAt, updatedAt, ...agentPayload } = selectedAgent;
       void createdAt;
@@ -84,28 +190,67 @@ export function BacktestsPage() {
       return api.runBacktest({
         symbol,
         timeframe,
-        limit: BACKTEST_CANDLE_LIMIT,
+        limit: candleLimit,
         agent: {
           ...agentPayload,
           id,
         },
         settings: {
-          startingBalance: 10000,
-          feeRate: 0.001,
-          slippageRate: 0.0005,
+          startingBalance: Math.max(10, startingBalance),
+          feeRate: effectiveFeeRate,
+          slippageRate: effectiveSlippageRate,
           positionSizeFraction: 0.95,
-          riskPct: 0.01,
-          atrStopMultiplier: 1.5,
-          rewardRiskMultiple: 2,
+          riskPct: Math.min(0.05, Math.max(0.001, riskPctInput / 100)),
+          atrStopMultiplier: atrStopMult,
+          rewardRiskMultiple: rrMultiple,
           allowShort: true,
+          breakevenAt1R,
+          oppositeSignalExit: false,
+          sessionFilter,
         },
       });
     },
     onSuccess: (result) => {
       setLatestBacktest(result);
-      queryClient.invalidateQueries({ queryKey: ["backtests"] });
+      setActiveTab("overview");
+      void queryClient.invalidateQueries({ queryKey: ["backtests"] });
     },
   });
+
+  const screenerMutation = useMutation({
+    mutationFn: () =>
+      api.runStrategyScreener({
+        timeframe,
+        limit: candleLimit,
+        startingBalance: Math.max(10, startingBalance),
+        riskPct: Math.min(0.05, Math.max(0.001, riskPctInput / 100)),
+        atrStopMultiplier: atrStopMult,
+        rewardRiskMultiple: rrMultiple,
+        breakevenAt1R,
+        sessionFilter,
+      }),
+    onSuccess: (data) => {
+      setScreenerResult(data);
+      setPromoteFeedback(null);
+    },
+  });
+
+  const promoteMutation = useMutation({
+    mutationFn: (payload: { symbols: string[]; playbook?: string }) =>
+      api.promoteScreenerWinners({
+        symbols: payload.symbols,
+        playbook: payload.playbook,
+        sessionFilter,
+        pauseOthers: true,
+      }),
+    onSuccess: (data) => {
+      setPromoteFeedback(
+        `Promoted ${data.promotedSymbols.join(", ")} to your active Auto-Bot watchlist (failing pairs paused).`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["forex-pairs"] });
+    },
+  });
+
   const backtestChatMutation = useMutation({
     mutationFn: (request: BacktestAssistantRequest) => {
       if (!latestBacktest) {
@@ -132,20 +277,20 @@ export function BacktestsPage() {
   const metrics = latestBacktest?.metrics;
   const walkForward = latestBacktest?.walkForward;
   const modelAnalysis = latestBacktest?.modelAnalysis;
+  const diagnostics = (latestBacktest?.validation?.diagnostics ?? {}) as DiagnosticsBag;
   const playbackTime = chartData[playbackIndex]?.time;
+
   const playedTrades = useMemo(() => {
     if (!latestBacktest || !playbackTime) {
       return latestBacktest?.trades ?? [];
     }
     return latestBacktest.trades.filter((trade) => trade.time <= playbackTime);
   }, [latestBacktest, playbackTime]);
+
   const selectedReplayTrade = useMemo(
     () => playedTrades.find((trade) => trade.id === selectedReplayTradeId) ?? null,
     [playedTrades, selectedReplayTradeId],
   );
-  const interpretation = metrics ? buildBacktestInterpretation(metrics, walkForward, modelAnalysis) : [];
-  const strategyNotes = buildStrategyNotes(selectedAgent);
-  const backtestChatError = backtestChatMutation.error ? (backtestChatMutation.error as Error).message : null;
 
   useEffect(() => {
     if (selectedReplayTradeId && !playedTrades.some((trade) => trade.id === selectedReplayTradeId)) {
@@ -153,27 +298,101 @@ export function BacktestsPage() {
     }
   }, [playedTrades, selectedReplayTradeId]);
 
+  const verdict = useMemo(
+    () => (metrics ? evaluateBacktestVerdict(metrics, latestBacktest?.symbol ?? symbol) : null),
+    [metrics, latestBacktest?.symbol, symbol],
+  );
+
+  const takeaways = useMemo(
+    () =>
+      metrics
+        ? buildPlainTakeaways(metrics, latestBacktest?.symbol ?? symbol, walkForward, diagnostics)
+        : [],
+    [metrics, latestBacktest?.symbol, symbol, walkForward, diagnostics],
+  );
+
   const submitBacktestQuestion = (request: BacktestAssistantRequest) => {
     setBacktestMessage(request.message);
+    setActiveTab("ai");
     backtestChatMutation.mutate(request);
   };
 
+  const breakevenWinRatePct = (100 / (1 + rrMultiple)).toFixed(1);
+  const triggerEntries = Object.entries(diagnostics.triggerBreakdown ?? {});
+  const runSymbol = latestBacktest?.symbol ?? symbol;
+  const runStartingBalance = latestBacktest?.settings?.startingBalance ?? startingBalance;
+
   return (
-    <div className="space-y-6">
-      <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Strategy Research</p>
-            <h3 className="mt-2 text-2xl font-semibold">Backtest {symbol} on {timeframe}</h3>
+    <div className="min-w-0 space-y-5">
+      {/* 1. CLEAN EXPERIMENT SETUP BAR */}
+      <section className="rounded-3xl border border-slate-800/80 bg-gradient-to-r from-slate-950 via-slate-900/60 to-slate-950 p-5 backdrop-blur">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 pb-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <FlaskConical className="h-4 w-4 text-cyan-400" />
+              <span className="text-[11px] font-bold uppercase tracking-[0.22em] text-cyan-400">
+                Strategy Backtesting Lab
+              </span>
+              <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold text-slate-300">
+                {isFx
+                  ? "Forex Cost Model: 0% Fee + Spread + 1 pip Slip"
+                  : "Crypto Cost Model: 0.10% Fee + Spread + 0.05% Slip"}
+              </span>
+            </div>
+            <h2 className="mt-1 text-xl font-bold text-slate-100 sm:text-2xl">
+              Test {symbol} on {timeframe} Before Risking Capital
+            </h2>
+            <p className="mt-1 text-xs text-slate-400">
+              Simulates your exact Trend Breakout rules on real historical candles, then scores whether this pair is worth enabling on your Auto-Bot.
+            </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3">
+
+          <button
+            type="button"
+            disabled={runBacktestMutation.isPending}
+            onClick={() => runBacktestMutation.mutate()}
+            className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 hover:from-emerald-300 hover:to-cyan-300 transition-all disabled:opacity-50"
+          >
+            <Play className="h-4 w-4 fill-current" />
+            {runBacktestMutation.isPending ? "Running Simulation..." : "Run Backtest"}
+          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={screenerMutation.isPending}
+              onClick={() => screenerMutation.mutate()}
+              className="inline-flex items-center gap-2 rounded-2xl border border-cyan-400/40 bg-cyan-500/15 px-4 py-3 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25 transition-all disabled:opacity-50"
+            >
+              <Compass className={`h-4 w-4 ${screenerMutation.isPending ? "animate-spin" : ""}`} />
+              {screenerMutation.isPending ? "Scanning All Pairs × 4 Playbooks..." : "Find Edge Across All Pairs"}
+            </button>
+            <button
+              type="button"
+              disabled={runBacktestMutation.isPending}
+              onClick={() => runBacktestMutation.mutate()}
+              className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 hover:from-emerald-300 hover:to-cyan-300 transition-all disabled:opacity-50"
+            >
+              <Play className="h-4 w-4 fill-current" />
+              {runBacktestMutation.isPending ? "Running Simulation..." : "Run Backtest"}
+            </button>
+          </div>
+        </div>
+
+        {/* Compact Editable Parameters Row */}
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-7">
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Strategy Agent
+            </span>
             <select
+              aria-label="Strategy Agent"
               value={selectedAgent?.id ?? ""}
               onChange={(event) => {
                 const agent = agentsQuery.data?.find((item) => item.id === event.target.value) ?? null;
                 setSelectedAgent(agent);
               }}
-              className="rounded-2xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm outline-none"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-500"
             >
               <option value="">Select agent</option>
               {(agentsQuery.data ?? []).map((agent) => (
@@ -182,705 +401,1169 @@ export function BacktestsPage() {
                 </option>
               ))}
             </select>
-            <button type="button" onClick={() => runBacktestMutation.mutate()} className="rounded-2xl bg-emerald-300 px-4 py-3 font-semibold text-slate-950">
-              {runBacktestMutation.isPending ? "Running..." : "Run backtest"}
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Starting Balance ($)
+            </span>
+            <input
+              type="number"
+              min={10}
+              step={100}
+              value={startingBalance}
+              onChange={(e) => setStartingBalance(Number(e.target.value) || 500)}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Risk / Trade (%)
+            </span>
+            <select
+              value={riskPctInput}
+              onChange={(e) => setRiskPctInput(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+            >
+              <option value={0.5}>0.5% (Conservative)</option>
+              <option value={1.0}>1.0% (Standard)</option>
+              <option value={2.0}>2.0% (Growth)</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Stop / Target (R:R)
+            </span>
+            <select
+              value={`${atrStopMult}-${rrMultiple}`}
+              onChange={(e) => {
+                const [a, r] = e.target.value.split("-").map(Number);
+                if (a) setAtrStopMult(a);
+                if (r) setRrMultiple(r);
+              }}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+            >
+              <option value="1.5-1.5">1.5x ATR · 1.5R</option>
+              <option value="1.5-2">1.5x ATR · 2.0R (Live)</option>
+              <option value="1.5-2.5">1.5x ATR · 2.5R</option>
+              <option value="2-2">2.0x ATR · 2.0R</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              History Bars
+            </span>
+            <select
+              value={candleLimit}
+              onChange={(e) => setCandleLimit(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+            >
+              <option value={500}>500 bars (~5d on 15m)</option>
+              <option value={1500}>1,500 bars (~15d on 15m)</option>
+              <option value={3000}>3,000 bars (~30d on 15m)</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Session Window
+            </span>
+            <select
+              value={sessionFilter}
+              onChange={(e) => setSessionFilter(e.target.value as "london_ny" | "all")}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-500"
+            >
+              <option value="london_ny">London + NY (07–20 UTC)</option>
+              <option value="all">24h All Sessions</option>
+            </select>
+          </label>
+
+          <div className="space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 block">
+              +1R Breakeven Move
+            </span>
+            <button
+              type="button"
+              onClick={() => setBreakevenAt1R((v) => !v)}
+              className={`w-full rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
+                breakevenAt1R
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-slate-950 text-slate-400"
+              }`}
+            >
+              {breakevenAt1R ? "ON (Matches Live)" : "OFF (Let Bracket Run)"}
             </button>
           </div>
         </div>
+
+        {/* Recent Saved Runs Switcher */}
+        {recentBacktestsQuery.data && recentBacktestsQuery.data.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800/60 pt-3 text-[11px]">
+            <span className="text-slate-500 font-semibold">Recent runs:</span>
+            {recentBacktestsQuery.data.slice(0, 5).map((run) => {
+              const active = latestBacktest?.id === run.id;
+              return (
+                <button
+                  key={run.id}
+                  type="button"
+                  onClick={() => setLatestBacktest(run)}
+                  className={`rounded-lg border px-2.5 py-1 font-mono transition-colors ${
+                    active
+                      ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
+                      : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {run.symbol} {run.timeframe} ·{" "}
+                  <span className={run.metrics.totalProfit >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    {run.metrics.totalReturnPct >= 0 ? "+" : ""}
+                    {run.metrics.totalReturnPct.toFixed(1)}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {runBacktestMutation.error && (
+          <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+            {(runBacktestMutation.error as Error).message}
+          </div>
+        )}
+        {screenerMutation.error && (
+          <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+            {(screenerMutation.error as Error).message}
+          </div>
+        )}
       </section>
 
-      {metrics ? (
-        <div className="grid gap-4 md:grid-cols-3 xl:grid-cols-6">
-          <MetricCard label="Return" value={`${metrics.totalReturnPct.toFixed(2)}%`} tone={metrics.totalReturnPct >= 0 ? "positive" : "warning"} />
-          <MetricCard label="Benchmark" value={`${metrics.benchmarkReturnPct.toFixed(2)}%`} tone={metrics.benchmarkReturnPct >= 0 ? "positive" : "warning"} />
-          <MetricCard label="Excess Return" value={`${metrics.excessReturnPct.toFixed(2)}%`} tone={metrics.excessReturnPct >= 0 ? "positive" : "warning"} />
-          <MetricCard label="Sharpe" value={metrics.sharpeRatio.toFixed(2)} />
-          <MetricCard label="Drawdown" value={`${metrics.maxDrawdownPct.toFixed(2)}%`} tone="warning" />
-          <MetricCard label="Win Rate" value={`${metrics.winRate.toFixed(2)}%`} />
-        </div>
-      ) : null}
-
-      {walkForward?.available ? (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-          <MetricCard label="Walk-Forward Avg Test" value={`${walkForward.averageTestReturnPct.toFixed(2)}%`} tone={walkForward.averageTestReturnPct >= 0 ? "positive" : "warning"} />
-          <MetricCard label="Walk-Forward Avg Excess" value={`${walkForward.averageTestExcessReturnPct.toFixed(2)}%`} tone={walkForward.averageTestExcessReturnPct >= 0 ? "positive" : "warning"} />
-          <MetricCard label="Beat Rate" value={`${walkForward.benchmarkBeatRatePct.toFixed(2)}%`} tone={walkForward.benchmarkBeatRatePct >= 50 ? "positive" : "warning"} />
-          <MetricCard label="Profitable Windows" value={`${walkForward.profitableWindowPct.toFixed(2)}%`} tone={walkForward.profitableWindowPct >= 50 ? "positive" : "warning"} />
-          <MetricCard label="Verdict" value={formatWalkForwardVerdict(walkForward.verdict)} tone={walkForward.verdict === "pass" ? "positive" : walkForward.verdict === "mixed" ? "neutral" : "warning"} />
-        </div>
-      ) : null}
-
-      {modelAnalysis?.available ? (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-          <MetricCard label="Model Signal" value={modelAnalysis.signal.action.toUpperCase()} tone={modelSignalTone(modelAnalysis.signal.action)} />
-          <MetricCard label="Upside Probability" value={`${modelAnalysis.signal.probabilityUpPct.toFixed(2)}%`} tone={modelAnalysis.signal.probabilityUpPct >= 50 ? "positive" : "warning"} />
-          <MetricCard label="Model Confidence" value={`${modelAnalysis.signal.confidencePct.toFixed(2)}%`} tone={modelAnalysis.signal.confidencePct >= 15 ? "positive" : "warning"} />
-          <MetricCard label="Held-Out Accuracy" value={`${modelAnalysis.performance.testAccuracyPct.toFixed(2)}%`} tone={modelAnalysis.performance.testAccuracyPct >= 55 ? "positive" : "warning"} />
-          <MetricCard label="Long Hit Rate" value={`${modelAnalysis.performance.predictedLongHitRatePct.toFixed(2)}%`} tone={modelAnalysis.performance.predictedLongHitRatePct >= 50 ? "positive" : "warning"} />
-        </div>
-      ) : null}
-
-      {latestBacktest || runBacktestMutation.error ? (
-        <section className="grid gap-6 xl:grid-cols-[0.8fr_1.2fr]">
-          <div className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-            <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Proof Checks</p>
-            <div className="mt-4 space-y-3 text-sm text-slate-300">
-              {latestBacktest ? (
-                <>
-                  <p>Candles validated: {latestBacktest.validation.candlesChecked}</p>
-                  <p>Sorted input: {latestBacktest.validation.isSorted ? "Yes" : "No"}</p>
-                  <p>Profit factor: {latestBacktest.metrics.profitFactor.toFixed(2)}</p>
-                  <p>Expectancy: ${latestBacktest.metrics.expectancy.toFixed(2)} per closed trade</p>
-                  <p>Exposure time: {latestBacktest.metrics.exposureTimePct.toFixed(2)}%</p>
-                  <p>Benchmark ending balance: ${latestBacktest.metrics.benchmarkEndingBalance.toFixed(2)}</p>
-                  {latestBacktest.validation.warnings.length > 0 ? (
-                    <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-amber-100">
-                      {latestBacktest.validation.warnings.map((warning) => (
-                        <p key={warning}>{warning}</p>
-                      ))}
-                    </div>
-                  ) : null}
-                </>
-              ) : (
-                <p>Backtest validation details will appear here after a run completes.</p>
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-            <p className="text-xs uppercase tracking-[0.22em] text-slate-500">What This Run Means</p>
-            {runBacktestMutation.error ? (
-              <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
-                {(runBacktestMutation.error as Error).message}
-              </div>
-            ) : (
-              <div className="mt-4 space-y-3">
-                {interpretation.map((line) => (
-                  <div key={line} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-200">
-                    {line}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </section>
-      ) : null}
-
-      <section className="grid gap-6 xl:grid-cols-[0.95fr_1.05fr]">
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Active Signal Stack</p>
-          <div className="mt-4 grid gap-3">
-            {strategyNotes.map((note) => (
-              <div key={note.title} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <p className="text-sm font-semibold text-slate-100">{note.title}</p>
-                <p className="mt-2 text-sm text-slate-300">{note.body}</p>
-              </div>
-            ))}
-          </div>
-          <p className="mt-4 text-sm text-slate-400">
-            Reward style, risk tolerance, and holding behavior are descriptive operator settings right now. The executable edge comes from the enabled strategy rules above, not from a trained model yet.
-          </p>
-        </section>
-
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+      {/* 1B. MULTI-PAIR × 4-PLAYBOOK OUT-OF-SAMPLE EDGE FINDER LEADERBOARD */}
+      {screenerResult && (
+        <section className="rounded-3xl border border-cyan-500/30 bg-slate-950/90 p-5 backdrop-blur space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
             <div>
-              <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Walk-Forward Validation</p>
-              <p className="mt-2 text-sm text-slate-300">
-                We slide a training window forward, then judge the next unseen test window. This is the first check that tells us whether the strategy still behaves outside the original sample.
+              <div className="flex flex-wrap items-center gap-2">
+                <Compass className="h-4 w-4 text-cyan-400" />
+                <h3 className="text-sm font-bold text-slate-100">
+                  Out-of-Sample Edge Leaderboard ({screenerResult.symbolsScanned} Pairs × 4 Playbooks · {screenerResult.timeframe})
+                </h3>
+                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  {screenerResult.passCount} PASS
+                </span>
+                <span className="rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold text-amber-300">
+                  {screenerResult.marginalCount} MARGINAL
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-400">
+                Ranked strictly on the <strong>locked final 40% unseen out-of-sample slice</strong> (prevents overfitting). Only pairs profitable in BOTH full history and unseen OOS earn a PASS.
               </p>
             </div>
-            {walkForward ? (
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-3 text-sm text-slate-100">
-                {formatWalkForwardVerdict(walkForward.verdict)}
-              </div>
-            ) : null}
-          </div>
 
-          {walkForward?.available ? (
-            <>
-              <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Windows</p>
-                  <p className="mt-2 text-xl font-semibold text-slate-100">{walkForward.windowCount}</p>
-                  <p className="mt-2 text-sm text-slate-400">
-                    {walkForward.trainCandlesPerWindow} train candles, then {walkForward.testCandlesPerWindow} unseen test candles.
-                  </p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Average Test Window</p>
-                  <p className={`mt-2 text-xl font-semibold ${walkForward.averageTestReturnPct >= 0 ? "text-emerald-300" : "text-amber-300"}`}>
-                    {walkForward.averageTestReturnPct.toFixed(2)}%
-                  </p>
-                  <p className="mt-2 text-sm text-slate-400">Benchmark: {walkForward.averageTestBenchmarkReturnPct.toFixed(2)}%</p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Average Excess</p>
-                  <p className={`mt-2 text-xl font-semibold ${walkForward.averageTestExcessReturnPct >= 0 ? "text-emerald-300" : "text-amber-300"}`}>
-                    {walkForward.averageTestExcessReturnPct.toFixed(2)}%
-                  </p>
-                  <p className="mt-2 text-sm text-slate-400">Beat rate: {walkForward.benchmarkBeatRatePct.toFixed(2)}%</p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Average Ride Quality</p>
-                  <p className="mt-2 text-xl font-semibold text-slate-100">Sharpe {walkForward.averageTestSharpeRatio.toFixed(2)}</p>
-                  <p className="mt-2 text-sm text-slate-400">Drawdown {walkForward.averageTestDrawdownPct.toFixed(2)}%</p>
-                </div>
-              </div>
-
-              {walkForward.warnings.length > 0 ? (
-                <div className="mt-5 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-100">
-                  {walkForward.warnings.map((warning) => (
-                    <p key={warning}>{warning}</p>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                {walkForward.windows.map((window) => (
-                  <div key={window.index} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                    <p className="text-sm font-semibold text-slate-100">Window {window.index}</p>
-                    <p className="mt-2 text-xs uppercase tracking-[0.16em] text-slate-500">
-                      Train {new Date(window.trainStart).toLocaleDateString()} to {new Date(window.trainEnd).toLocaleDateString()}
-                    </p>
-                    <p className="mt-1 text-xs uppercase tracking-[0.16em] text-slate-500">
-                      Test {new Date(window.testStart).toLocaleDateString()} to {new Date(window.testEnd).toLocaleDateString()}
-                    </p>
-                    <div className="mt-3 space-y-2 text-sm text-slate-300">
-                      <p>Train return: {window.trainReturnPct.toFixed(2)}%</p>
-                      <p>Test return: {window.testReturnPct.toFixed(2)}%</p>
-                      <p>Test benchmark: {window.testBenchmarkReturnPct.toFixed(2)}%</p>
-                      <p>Test excess: {window.testExcessReturnPct.toFixed(2)}%</p>
-                      <p>Test trades: {window.testTotalTrades}</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </>
-          ) : (
-            <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
-              {walkForward?.warnings[0] ?? "Run a larger backtest window to unlock walk-forward validation."}
-            </div>
-          )}
-        </section>
-      </section>
-
-      <section className="grid gap-6 xl:grid-cols-[1.05fr_0.95fr]">
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Model Intelligence</p>
-          {modelAnalysis?.available ? (
-            <>
-              <div className="mt-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <p className="text-sm font-semibold text-slate-100">{modelAnalysis.explanation.summary}</p>
-                <p className="mt-2 text-sm text-slate-400">
-                  Latest model view as of {new Date(modelAnalysis.signal.asOf).toLocaleString()} using a {modelAnalysis.modelType.replaceAll("_", " ")} over a {modelAnalysis.labelHorizonBars}-bar horizon.
-                </p>
-              </div>
-
-              <div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Train/Test Samples</p>
-                  <p className="mt-2 text-xl font-semibold text-slate-100">
-                    {modelAnalysis.tuning.trainSamples + modelAnalysis.tuning.validationSamples} / {modelAnalysis.tuning.testSamples}
-                  </p>
-                  <p className="mt-2 text-sm text-slate-400">
-                    {modelAnalysis.tuning.trainSamples} train, {modelAnalysis.tuning.validationSamples} validation, {modelAnalysis.tuning.testSamples} locked test.
-                  </p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Held-Out Precision</p>
-                  <p className={`mt-2 text-xl font-semibold ${modelAnalysis.performance.testPrecisionPct >= 50 ? "text-emerald-300" : "text-amber-300"}`}>
-                    {modelAnalysis.performance.testPrecisionPct.toFixed(2)}%
-                  </p>
-                  <p className="mt-2 text-sm text-slate-400">Recall {modelAnalysis.performance.testRecallPct.toFixed(2)}%</p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Avg Forward Return</p>
-                  <p className={`mt-2 text-xl font-semibold ${modelAnalysis.performance.testAverageForwardReturnPct >= 0 ? "text-emerald-300" : "text-amber-300"}`}>
-                    {modelAnalysis.performance.testAverageForwardReturnPct.toFixed(2)}%
-                  </p>
-                  <p className="mt-2 text-sm text-slate-400">On held-out labeled samples.</p>
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Features Used</p>
-                  <p className="mt-2 text-xl font-semibold text-slate-100">{modelAnalysis.featuresUsed.length}</p>
-                  <p className="mt-2 text-sm text-slate-400">{modelAnalysis.featuresUsed.slice(0, 2).join(" • ")}</p>
-                </div>
-              </div>
-
-              <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-                <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Tuned Configuration</p>
-                <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3 text-sm text-slate-300">
-                  <p>Horizon: {modelAnalysis.tuning.selectedConfig.horizonBars} bars</p>
-                  <p>Learning rate: {modelAnalysis.tuning.selectedConfig.learningRate.toFixed(2)}</p>
-                  <p>Regularization: {modelAnalysis.tuning.selectedConfig.regularization.toFixed(4)}</p>
-                  <p>Buy threshold: {modelAnalysis.tuning.selectedConfig.buyThreshold.toFixed(2)}</p>
-                  <p>Sell threshold: {modelAnalysis.tuning.selectedConfig.sellThreshold.toFixed(2)}</p>
-                  <p>Validation score: {modelAnalysis.tuning.bestValidationScore.toFixed(2)}</p>
-                </div>
-                <p className="mt-3 text-sm text-slate-400">
-                  The tuner searched {modelAnalysis.tuning.candidateCount} candidate configurations using a time-ordered validation slice, then kept the test slice locked for the final check.
-                </p>
-              </div>
-
-              <div className="mt-5 grid gap-3 md:grid-cols-2">
-                {modelAnalysis.explanation.reasoning.map((reason) => (
-                  <div key={reason} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-200">
-                    {reason}
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-                <p className="text-xs uppercase tracking-[0.18em] text-slate-500">Top Tuning Trials</p>
-                <div className="mt-4 grid gap-3 md:grid-cols-2">
-                  {modelAnalysis.tuning.topTrials.map((trial, index) => (
-                    <div key={`${trial.horizonBars}-${trial.learningRate}-${trial.regularization}-${index}`} className="rounded-2xl border border-slate-800 bg-slate-950/70 p-4">
-                      <div className="flex items-center justify-between gap-3">
-                        <p className="text-sm font-semibold text-slate-100">Trial {index + 1}</p>
-                        <p className="text-sm text-cyan-200">Score {trial.validationScore.toFixed(2)}</p>
-                      </div>
-                      <div className="mt-3 space-y-2 text-sm text-slate-300">
-                        <p>Horizon {trial.horizonBars} bars • LR {trial.learningRate.toFixed(2)} • Reg {trial.regularization.toFixed(4)}</p>
-                        <p>Thresholds {trial.buyThreshold.toFixed(2)} / {trial.sellThreshold.toFixed(2)}</p>
-                        <p>Accuracy {trial.accuracyPct.toFixed(2)}% • Precision {trial.precisionPct.toFixed(2)}%</p>
-                        <p>Long hit rate {trial.predictedLongHitRatePct.toFixed(2)}% • Long calls {trial.predictedLongCount}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {modelAnalysis.explanation.caveats.length > 0 ? (
-                <div className="mt-5 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-100">
-                  {modelAnalysis.explanation.caveats.map((caveat) => (
-                    <p key={caveat}>{caveat}</p>
-                  ))}
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <div className="mt-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
-              {modelAnalysis?.explanation.summary ?? "Run a fresh backtest to generate the baseline model analysis."}
-            </div>
-          )}
-        </section>
-
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Why The Model Thinks That</p>
-          {modelAnalysis?.available ? (
-            <div className="mt-4 space-y-3">
-              {modelAnalysis.topFeatures.map((feature) => (
-                <div key={feature.name} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                  <div className="flex items-center justify-between gap-3">
-                    <p className="text-sm font-semibold text-slate-100">{feature.label}</p>
-                    <p className={feature.effect === "supports_upside" ? "text-sm font-semibold text-emerald-300" : "text-sm font-semibold text-amber-300"}>
-                      {feature.effect === "supports_upside" ? "Supports upside" : "Leans downside"}
-                    </p>
-                  </div>
-                  <p className="mt-2 text-sm text-slate-300">{feature.detail}</p>
-                  <div className="mt-3 flex flex-wrap gap-3 text-xs uppercase tracking-[0.14em] text-slate-500">
-                    <span>Feature value {feature.value.toFixed(4)}</span>
-                    <span>Contribution {feature.contribution.toFixed(4)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="mt-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
-              The explanation layer appears after a fresh model-backed backtest run.
-            </div>
-          )}
-        </section>
-      </section>
-
-      <section className="grid gap-6 xl:grid-cols-[0.95fr_1.05fr]">
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Research Assistant</p>
-          <h3 className="mt-2 text-2xl font-semibold">Ask about this exact run</h3>
-          <p className="mt-3 text-sm text-slate-400">
-            This assistant uses the saved backtest you just ran, including the rule stack, walk-forward verdict, tuned model output, and replay focus you select from the chart or execution log.
-          </p>
-          <textarea
-            value={backtestMessage}
-            onChange={(event) => setBacktestMessage(event.target.value)}
-            className="mt-5 min-h-32 w-full rounded-3xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm outline-none"
-          />
-          <div className="mt-4 flex flex-wrap gap-3">
-            <button
-              type="button"
-              onClick={() => submitBacktestQuestion({ message: backtestMessage })}
-              className="rounded-2xl bg-cyan-300 px-4 py-3 font-semibold text-slate-950"
-            >
-              {backtestChatMutation.isPending ? "Thinking..." : "Generate Brief"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setBacktestMessage("Why is the model BUY while the strategy fails out of sample?")}
-              className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-            >
-              Explain Model vs Strategy
-            </button>
-            <button
-              type="button"
-              onClick={() => setBacktestMessage("What should I change next in the rule logic, model tuning, or risk settings?")}
-              className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-            >
-              Suggest Next Experiments
-            </button>
-          </div>
-          {backtestChatError ? (
-            <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-100">
-              {backtestChatError}
-            </div>
-          ) : null}
-        </section>
-
-        <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Run Conversation</p>
-          <div className="mt-4 space-y-3">
-            {(backtestChatMutation.data?.messages ?? []).length > 0 ? (
-              backtestChatMutation.data?.messages.map((entry) => (
-                <div key={entry.id} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm">
-                  <p className="text-xs uppercase tracking-[0.18em] text-slate-500">{entry.role}</p>
-                  <p className="mt-2 whitespace-pre-wrap text-slate-200">{entry.content}</p>
-                </div>
-              ))
-            ) : (
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
-                Run a backtest, then generate an operator brief, ask why the model and strategy disagree, or request the next experiments worth testing.
-              </div>
+            {screenerResult.recommendedPairs.length > 0 && (
+              <button
+                type="button"
+                disabled={promoteMutation.isPending}
+                onClick={() =>
+                  promoteMutation.mutate({
+                    symbols: screenerResult.recommendedPairs,
+                    playbook: screenerResult.leaderboard[0]?.playbookId,
+                  })
+                }
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 shadow hover:from-emerald-300 hover:to-cyan-300 disabled:opacity-50"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                {promoteMutation.isPending
+                  ? "Promoting..."
+                  : `Promote ${screenerResult.recommendedPairs.length} PASS Pair(s) to Auto-Bot`}
+              </button>
             )}
           </div>
-        </section>
-      </section>
 
-      <section className="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
-        <div className="space-y-6">
-          {chartData.length > 0 && latestBacktest ? (
-            <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-              <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          {promoteFeedback && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+              {promoteFeedback}
+            </div>
+          )}
+
+          <div className="w-full overflow-hidden rounded-xl border border-slate-800/70">
+            <table className="w-full table-fixed text-left text-xs">
+              <thead className="bg-slate-900/70 text-[10px] uppercase tracking-wider text-slate-400 border-b border-slate-800/70">
+                <tr>
+                  <th className="w-[26%] px-3 py-2.5 font-medium">Pair &amp; Playbook</th>
+                  <th className="w-[14%] px-3 py-2.5 font-medium text-center">Verdict</th>
+                  <th className="w-[22%] px-3 py-2.5 font-medium text-right">Unseen OOS (40%)</th>
+                  <th className="w-[22%] px-3 py-2.5 font-medium text-right">Full Window</th>
+                  <th className="w-[16%] px-3 py-2.5 font-medium text-center">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/50">
+                {screenerResult.leaderboard.slice(0, 12).map((row) => (
+                  <tr
+                    key={`${row.symbol}-${row.playbookId}`}
+                    className="hover:bg-slate-900/50 transition-colors"
+                  >
+                    <td className="px-3 py-2.5">
+                      <p className="font-bold text-slate-100">{row.symbol}</p>
+                      <p className="text-[10px] text-cyan-300 truncate">{row.playbookName}</p>
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      <span
+                        className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
+                          row.verdict === "PASS"
+                            ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : row.verdict === "MARGINAL"
+                              ? "border border-amber-500/40 bg-amber-500/15 text-amber-300"
+                              : "border border-slate-700 bg-slate-800/70 text-slate-400"
+                        }`}
+                      >
+                        {row.verdict}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono">
+                      <p
+                        className={`font-bold ${
+                          row.outOfSample.netProfit > 0
+                            ? "text-emerald-400"
+                            : row.outOfSample.netProfit < 0
+                              ? "text-rose-400"
+                              : "text-slate-400"
+                        }`}
+                      >
+                        {formatMoney(row.outOfSample.netProfit)} · PF {row.outOfSample.profitFactor.toFixed(2)}
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        {row.outOfSample.totalTrades} trades · {row.outOfSample.winRatePct.toFixed(0)}% WR
+                      </p>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono">
+                      <p
+                        className={
+                          row.full.netProfit > 0
+                            ? "text-emerald-300"
+                            : row.full.netProfit < 0
+                              ? "text-rose-300"
+                              : "text-slate-400"
+                        }
+                      >
+                        {formatMoney(row.full.netProfit)} · PF {row.full.profitFactor.toFixed(2)}
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        {row.full.totalTrades} trades · DD {row.full.maxDrawdownPct.toFixed(1)}%
+                      </p>
+                    </td>
+                    <td className="px-3 py-2.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() => setSymbol(row.symbol)}
+                        className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/20"
+                      >
+                        Inspect Pair
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {screenerResult.passCount === 0 && (
+            <p className="text-xs text-amber-300">
+              No pair passed strict out-of-sample gates on {screenerResult.timeframe} ({screenerResult.barsRequested} bars). Try switching timeframe to <strong>1h</strong>, toggling <strong>+1R Breakeven OFF</strong>, or increasing History Bars to <strong>3,000</strong>.
+            </p>
+          )}
+        </section>
+      )}
+
+      {/* 2. EMPTY STATE BEFORE FIRST RUN */}
+      {!latestBacktest && !runBacktestMutation.isPending && (
+      {!latestBacktest && !screenerResult && !runBacktestMutation.isPending && (
+        <section className="rounded-3xl border border-dashed border-slate-800 bg-slate-950/60 p-8 text-center">
+          <FlaskConical className="mx-auto h-9 w-9 text-cyan-400/70" />
+          <h3 className="mt-3 text-base font-bold text-slate-100">
+            Ready to test {symbol} ({timeframe})
+          </h3>
+          <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-slate-400">
+            Set your real starting balance (e.g. <strong>$500</strong>), pick <strong>1,500 bars</strong> for enough sample trades, and click <strong>Run Backtest</strong>. You will get a plain-English <strong>PASS / MARGINAL / FAIL</strong> verdict, an Equity Curve, and a breakdown of which setup triggers actually made money.
+          </p>
+        </section>
+      )}
+
+      {/* 3. INSTANT VERDICT BANNER + 5 CORE METRICS */}
+      {latestBacktest && metrics && verdict && (
+        <>
+          <section
+            className={`rounded-3xl border p-5 backdrop-blur ${
+              verdict.level === "pass"
+                ? "border-emerald-500/40 bg-emerald-950/20"
+                : verdict.level === "marginal"
+                  ? "border-amber-500/40 bg-amber-950/20"
+                  : "border-rose-500/40 bg-rose-950/20"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                {verdict.level === "pass" ? (
+                  <CheckCircle2 className="mt-0.5 h-6 w-6 shrink-0 text-emerald-400" />
+                ) : verdict.level === "marginal" ? (
+                  <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0 text-amber-400" />
+                ) : (
+                  <ShieldAlert className="mt-0.5 h-6 w-6 shrink-0 text-rose-400" />
+                )}
                 <div>
-                  <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Strategy replay</p>
-                  <p className="mt-2 text-sm text-slate-300">
-                    Scrub from past to future to see entries and exits appear as the agent would have seen them. Past candles stay bright; future candles stay faded.
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider ${
+                        verdict.level === "pass"
+                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                          : verdict.level === "marginal"
+                            ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                            : "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                      }`}
+                    >
+                      {verdict.badge}
+                    </span>
+                    <span className="text-xs font-mono text-slate-300">
+                      {runSymbol} · {latestBacktest.timeframe} · {latestBacktest.validation.candlesChecked} bars
+                    </span>
+                    {latestBacktest.validation.dataSource && (
+                      <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] uppercase font-mono text-slate-300">
+                        Data: {latestBacktest.validation.dataSource}
+                      </span>
+                    )}
+                    {diagnostics.parityMode && (
+                      <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300">
+                        {diagnostics.parityMode === "mtf_h4_h1_m15" ? "Live MTF H4+H1+M15 Parity" : "Single-TF Proxy"}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="mt-1.5 text-base font-bold text-slate-100">{verdict.headline}</h3>
+                  <p className="mt-0.5 text-xs text-slate-300">{verdict.detail}</p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
+              </div>
+
+              <div className="text-right font-mono">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">Simulated Balance</p>
+                <p className="text-lg font-black text-slate-100">
+                  ${runStartingBalance.toLocaleString()} →{" "}
+                  <span className={metrics.totalProfit >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                    ${metrics.endingBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </p>
+                <p className={`text-xs font-semibold ${metrics.totalProfit >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                  {formatMoney(metrics.totalProfit)} ({metrics.totalReturnPct >= 0 ? "+" : ""}
+                  {metrics.totalReturnPct.toFixed(2)}%)
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* 5 ESSENTIAL METRICS (PLAIN LABELS + TARGETS) */}
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <CompactKpi
+              label="Profit Factor"
+              value={metrics.profitFactor.toFixed(2)}
+              hint="Target ≥ 1.25 (wins ÷ losses)"
+              tone={metrics.profitFactor >= 1.25 ? "positive" : metrics.profitFactor >= 1 ? "neutral" : "negative"}
+            />
+            <CompactKpi
+              label="Win Rate"
+              value={`${metrics.winRate.toFixed(1)}%`}
+              hint={`${metrics.totalTrades} closed trades (BE: ${breakevenWinRatePct}%)`}
+              tone={metrics.winRate >= Number(breakevenWinRatePct) ? "positive" : "negative"}
+            />
+            <CompactKpi
+              label="Avg Profit / Trade"
+              value={formatMoney(metrics.expectancy)}
+              hint="Net expectancy after spread & fees"
+              tone={metrics.expectancy > 0 ? "positive" : metrics.expectancy < 0 ? "negative" : "neutral"}
+            />
+            <CompactKpi
+              label="Max Drawdown"
+              value={`${metrics.maxDrawdownPct.toFixed(2)}%`}
+              hint="Worst peak-to-valley dip"
+              tone={metrics.maxDrawdownPct <= 10 ? "positive" : "negative"}
+            />
+            <CompactKpi
+              label="Sharpe Ratio"
+              value={metrics.sharpeRatio.toFixed(2)}
+              hint={`In market ${metrics.exposureTimePct.toFixed(0)}% of bars`}
+              tone={metrics.sharpeRatio >= 1 ? "positive" : "neutral"}
+            />
+          </div>
+
+          {/* 4. CLEAN TABBED WORKSPACE */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 pb-2">
+            {(
+              [
+                { id: "overview", label: "Overview & Equity Curve" },
+                { id: "replay", label: `Chart & Trades (${latestBacktest.trades.length})` },
+                { id: "stress", label: "Walk-Forward & Stress Tests" },
+                { id: "ai", label: "AI Operator Brief" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-xl px-4 py-2 text-xs font-bold transition-all ${
+                  activeTab === tab.id
+                    ? "border border-cyan-500/40 bg-cyan-500/15 text-cyan-200"
+                    : "text-slate-400 hover:bg-slate-900/60 hover:text-slate-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* TAB 1: OVERVIEW & EQUITY */}
+          {activeTab === "overview" && (
+            <div className="grid gap-5 xl:grid-cols-[1.25fr_0.75fr]">
+              <div className="min-w-0 space-y-5">
+                {/* Equity Curve Chart */}
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-3 mb-4">
+                    <div className="flex items-center gap-2">
+                      {metrics.totalProfit >= 0 ? (
+                        <TrendingUp className="h-4 w-4 text-emerald-400" />
+                      ) : (
+                        <TrendingDown className="h-4 w-4 text-rose-400" />
+                      )}
+                      <h3 className="text-sm font-bold text-slate-100">Account Equity Curve</h3>
+                    </div>
+                    <span className="text-xs font-mono text-slate-400">
+                      Start ${runStartingBalance.toLocaleString()} · End ${metrics.endingBalance.toFixed(2)}
+                    </span>
+                  </div>
+                  <EquityCurveChart
+                    points={latestBacktest.equityCurve}
+                    startingBalance={runStartingBalance}
+                  />
+                </section>
+
+                {/* Trigger Breakdown */}
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-3 mb-3">
+                    <div className="flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-cyan-400" />
+                      <h3 className="text-sm font-bold text-slate-100">
+                        Performance by Setup Trigger (Keep Winners, Kill Losers)
+                      </h3>
+                    </div>
+                  </div>
+                  {triggerEntries.length > 0 ? (
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      {triggerEntries.map(([name, row]) => (
+                        <div
+                          key={name}
+                          className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5"
+                        >
+                          <p className="text-xs font-bold uppercase tracking-wide text-cyan-300">
+                            {name.replaceAll("_", " ")}
+                          </p>
+                          <p
+                            className={`mt-1.5 font-mono text-lg font-black ${
+                              row.netProfit >= 0 ? "text-emerald-400" : "text-rose-400"
+                            }`}
+                          >
+                            {formatMoney(row.netProfit)}
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-400">
+                            {row.trades} trades · {row.wins} wins ({row.winRatePct.toFixed(0)}% WR)
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400">
+                      No closed trades with trigger breakdown in this window yet. Try increasing History Bars to 1,500 or 3,000.
+                    </p>
+                  )}
+                </section>
+              </div>
+
+              {/* Right Column: Plain Takeaways + Excursion / Monte Carlo */}
+              <div className="min-w-0 space-y-5">
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                  <h3 className="text-sm font-bold text-slate-100 border-b border-slate-800/80 pb-3">
+                    What This Run Means (Plain English)
+                  </h3>
+                  <div className="mt-3 space-y-2.5">
+                    {takeaways.map((line) => (
+                      <div
+                        key={line}
+                        className="rounded-xl border border-slate-800/80 bg-slate-900/50 p-3 text-xs leading-relaxed text-slate-200"
+                      >
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                  {latestBacktest.validation.warnings.length > 0 && (
+                    <div className="mt-3 space-y-1 rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-[11px] text-amber-100">
+                      <p className="font-bold uppercase tracking-wider text-amber-300">Engine Notes</p>
+                      {latestBacktest.validation.warnings.map((w) => (
+                        <p key={w}>• {w}</p>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Excursion & Monte Carlo Summary */}
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5 space-y-3">
+                  <h3 className="text-sm font-bold text-slate-100 border-b border-slate-800/80 pb-2.5">
+                    Robustness Check (Excursion &amp; Monte Carlo)
+                  </h3>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3">
+                      <p className="text-[10px] uppercase text-slate-400">Monte Carlo Win Prob</p>
+                      <p className="mt-1 font-mono text-base font-bold text-slate-100">
+                        {diagnostics.monteCarlo?.available
+                          ? `${diagnostics.monteCarlo.probProfitable}%`
+                          : "Need 5+ trades"}
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-slate-500">
+                        {diagnostics.monteCarlo?.available
+                          ? `5th-pct worst: ${formatMoney(diagnostics.monteCarlo.p5Profit ?? 0)}`
+                          : "Resamples trade order"}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3">
+                      <p className="text-[10px] uppercase text-slate-400">Avg MFE / MAE (R)</p>
+                      <p className="mt-1 font-mono text-base font-bold text-slate-100">
+                        {diagnostics.excursion?.count
+                          ? `+${diagnostics.excursion.avgMfeR}R / ${diagnostics.excursion.avgMaeR}R`
+                          : "—"}
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-slate-500">
+                        {diagnostics.excursion?.count
+                          ? `${diagnostics.excursion.losersThatReachedPlus1R} losers hit +1R first`
+                          : "Max favorable vs adverse"}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: CHART & REPLAY + EXECUTION LOG */}
+          {activeTab === "replay" && (
+            <div className="grid gap-5 xl:grid-cols-[1.2fr_0.8fr]">
+              <div className="min-w-0 space-y-4">
+                {chartData.length > 0 && (
+                  <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsPlaying((c) => !c)}
+                          className="rounded-xl border border-cyan-500/30 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200"
+                        >
+                          {isPlaying ? "Pause Replay" : "Play Replay"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsPlaying(false);
+                            setPlaybackIndex(0);
+                          }}
+                          className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
+                        >
+                          Restart
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsPlaying(false);
+                            setPlaybackIndex(Math.max(0, playbackIndex - 1));
+                          }}
+                          className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
+                        >
+                          Step Back
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsPlaying(false);
+                            setPlaybackIndex(Math.min(chartData.length - 1, playbackIndex + 1));
+                          }}
+                          className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200"
+                        >
+                          Step Forward
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!playbackTime}
+                        onClick={() =>
+                          submitBacktestQuestion({
+                            message: buildReplayMomentPrompt(playbackTime, playbackIndex, playedTrades.length),
+                            replayTime: playbackTime,
+                            playbackIndex,
+                          })
+                        }
+                        className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 disabled:opacity-40"
+                      >
+                        Explain Current Replay Moment
+                      </button>
+                    </div>
+
+                    <div className="mt-3">
+                      <input
+                        aria-label="Replay progress"
+                        type="range"
+                        min={0}
+                        max={Math.max(0, chartData.length - 1)}
+                        value={Math.min(playbackIndex, Math.max(0, chartData.length - 1))}
+                        onChange={(event) => {
+                          setIsPlaying(false);
+                          setPlaybackIndex(Number(event.target.value));
+                        }}
+                        className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-800 accent-emerald-300"
+                      />
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                        <span>
+                          Replay bar {Math.min(playbackIndex + 1, chartData.length)} of {chartData.length}
+                        </span>
+                        <span>{playbackTime ? new Date(playbackTime).toLocaleString() : "—"}</span>
+                        <span>{playedTrades.length} trade events revealed</span>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                <CandlestickChart
+                  data={chartData}
+                  trades={latestBacktest.trades}
+                  playbackIndex={playbackIndex}
+                  selectedTradeId={selectedReplayTrade?.id ?? undefined}
+                  onTradeSelect={(trade) => {
+                    setSelectedReplayTradeId(trade.id);
+                    setBacktestMessage(buildTradePrompt(trade, runSymbol));
+                  }}
+                />
+              </div>
+
+              {/* Execution Log with Proper FX Precision */}
+              <div className="min-w-0 space-y-4">
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-4">
+                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+                    <h3 className="text-sm font-bold text-slate-100">Simulated Trade Log</h3>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      Showing latest {Math.min(20, playedTrades.length)} of {playedTrades.length}
+                    </span>
+                  </div>
+
+                  <div className="mt-3 max-h-[460px] space-y-2.5 overflow-y-auto pr-1">
+                    {playedTrades
+                      .slice(-20)
+                      .reverse()
+                      .map((trade) => {
+                        const isExit = trade.profit !== undefined && trade.profit !== null;
+                        const isWin = (trade.profit ?? 0) > 0;
+                        return (
+                          <div
+                            key={trade.id}
+                            className={`rounded-xl border p-3 text-xs ${
+                              selectedReplayTrade?.id === trade.id
+                                ? "border-amber-400/50 bg-amber-500/10"
+                                : "border-slate-800 bg-slate-900/50"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                    trade.type === "buy"
+                                      ? "bg-emerald-500/15 text-emerald-300"
+                                      : "bg-rose-500/15 text-rose-300"
+                                  }`}
+                                >
+                                  {trade.type.toUpperCase()}
+                                </span>
+                                <span className="font-mono font-semibold text-slate-100">
+                                  {formatAssetPrice(trade.price, runSymbol)}
+                                </span>
+                              </div>
+                              {isExit ? (
+                                <span
+                                  className={`font-mono font-bold ${
+                                    isWin ? "text-emerald-400" : "text-rose-400"
+                                  }`}
+                                >
+                                  {formatMoney(trade.profit ?? 0)}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] uppercase text-slate-500">Entry</span>
+                              )}
+                            </div>
+                            <p className="mt-1 text-[10px] text-slate-500">
+                              {new Date(trade.time).toLocaleString()}
+                            </p>
+                            <p className="mt-1 text-[11px] text-slate-400 break-words">{trade.reason}</p>
+                            <div className="mt-2 flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedReplayTradeId(trade.id);
+                                  submitBacktestQuestion({
+                                    message: buildTradePrompt(trade, runSymbol),
+                                    tradeId: trade.id,
+                                    replayTime: playbackTime,
+                                    playbackIndex,
+                                  });
+                                }}
+                                className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/20"
+                              >
+                                Explain This Trade
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                    {playedTrades.length === 0 && (
+                      <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-center text-xs text-slate-500">
+                        No trades triggered in this replay window.
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: WALK-FORWARD, SENSITIVITY & EXPLORATORY ML */}
+          {activeTab === "stress" && (
+            <div className="space-y-5">
+              <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-100">Walk-Forward Out-of-Sample Check</h3>
+                    <p className="text-xs text-slate-400">
+                      Splits history into rolling unseen slices to verify performance isn&apos;t just lucky timing on one stretch.
+                    </p>
+                  </div>
+                  {walkForward && (
+                    <span className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-bold text-slate-200">
+                      {formatWalkForwardVerdict(walkForward.verdict)}
+                    </span>
+                  )}
+                </div>
+
+                {walkForward?.available ? (
+                  <>
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <CompactKpi
+                        label="Test Windows"
+                        value={`${walkForward.windowCount}`}
+                        hint={`${walkForward.testCandlesPerWindow} unseen bars each`}
+                        tone="neutral"
+                      />
+                      <CompactKpi
+                        label="Avg Test Return"
+                        value={`${walkForward.averageTestReturnPct.toFixed(2)}%`}
+                        hint={`Profitable windows: ${walkForward.profitableWindowPct.toFixed(0)}%`}
+                        tone={walkForward.averageTestReturnPct >= 0 ? "positive" : "negative"}
+                      />
+                      <CompactKpi
+                        label="Avg Test Sharpe"
+                        value={walkForward.averageTestSharpeRatio.toFixed(2)}
+                        hint={`Avg drawdown ${walkForward.averageTestDrawdownPct.toFixed(2)}%`}
+                        tone={walkForward.averageTestSharpeRatio >= 0.8 ? "positive" : "neutral"}
+                      />
+                      <CompactKpi
+                        label="Benchmark Beat Rate"
+                        value={`${walkForward.benchmarkBeatRatePct.toFixed(0)}%`}
+                        hint="Relevant mainly for Crypto/Stocks"
+                        tone="neutral"
+                      />
+                    </div>
+
+                    <div className="mt-4 grid gap-3 md:grid-cols-3">
+                      {walkForward.windows.map((win) => (
+                        <div
+                          key={win.index}
+                          className="rounded-xl border border-slate-800 bg-slate-900/50 p-3.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-slate-100">Window {win.index}</span>
+                            <span
+                              className={`font-mono font-bold ${
+                                win.testReturnPct >= 0 ? "text-emerald-400" : "text-rose-400"
+                              }`}
+                            >
+                              {win.testReturnPct >= 0 ? "+" : ""}
+                              {win.testReturnPct.toFixed(2)}%
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[10px] text-slate-500">
+                            Test: {new Date(win.testStart).toLocaleDateString()} →{" "}
+                            {new Date(win.testEnd).toLocaleDateString()}
+                          </p>
+                          <p className="mt-1.5 text-slate-400">
+                            Trades: {win.testTotalTrades} · DD: {win.testMaxDrawdownPct.toFixed(2)}% · Sharpe:{" "}
+                            {win.testSharpeRatio.toFixed(2)}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-3 text-xs text-slate-400">
+                    {walkForward?.warnings[0] ?? "Use at least 500+ bars to unlock walk-forward windows."}
+                  </p>
+                )}
+              </section>
+
+              {/* Sensitivity Grid */}
+              {diagnostics.sensitivity?.available && diagnostics.sensitivity.rows && (
+                <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                  <h3 className="text-sm font-bold text-slate-100">
+                    Parameter Sensitivity (ATR Stop × R:R Target)
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    A healthy strategy stays profitable across neighboring stop/target combos instead of collapsing if one parameter shifts.
+                  </p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {diagnostics.sensitivity.rows.map((row) => (
+                      <div
+                        key={`${row.atrStopMultiplier}-${row.rewardRiskMultiple}`}
+                        className="rounded-xl border border-slate-800 bg-slate-900/50 p-3 text-xs"
+                      >
+                        <p className="font-mono font-bold text-cyan-300">
+                          {row.atrStopMultiplier}x ATR · {row.rewardRiskMultiple}R
+                        </p>
+                        <p
+                          className={`mt-1 font-mono text-base font-bold ${
+                            (row.totalReturnPct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                          }`}
+                        >
+                          {(row.totalReturnPct ?? 0) >= 0 ? "+" : ""}
+                          {(row.totalReturnPct ?? 0).toFixed(2)}%
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-400">
+                          PF {(row.profitFactor ?? 0).toFixed(2)} · {row.totalTrades ?? 0} trades · DD{" "}
+                          {(row.maxDrawdownPct ?? 0).toFixed(1)}%
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Exploratory ML Model (Collapsed by default so it never confuses strategy results) */}
+              {modelAnalysis?.available && (
+                <details className="rounded-2xl border border-slate-800/80 bg-slate-950/60 p-4 text-xs">
+                  <summary className="cursor-pointer font-bold text-slate-300 hover:text-cyan-300">
+                    Exploratory Baseline ML Model (Diagnostic Only — Not Used for Trade Execution)
+                  </summary>
+                  <div className="mt-3 space-y-3 text-slate-300">
+                    <p>{modelAnalysis.explanation.summary}</p>
+                    <div className="grid gap-3 sm:grid-cols-4">
+                      <CompactKpi
+                        label="Model Lean"
+                        value={modelAnalysis.signal.action.toUpperCase()}
+                        hint={`${modelAnalysis.signal.probabilityUpPct.toFixed(1)}% upside`}
+                        tone="neutral"
+                      />
+                      <CompactKpi
+                        label="Held-Out Accuracy"
+                        value={`${modelAnalysis.performance.testAccuracyPct.toFixed(1)}%`}
+                        hint={`Train ${modelAnalysis.performance.trainAccuracyPct.toFixed(1)}%`}
+                        tone={modelAnalysis.performance.testAccuracyPct >= 55 ? "positive" : "negative"}
+                      />
+                      <CompactKpi
+                        label="Long Hit Rate"
+                        value={`${modelAnalysis.performance.predictedLongHitRatePct.toFixed(1)}%`}
+                        hint={`${modelAnalysis.testSamples} locked test samples`}
+                        tone="neutral"
+                      />
+                      <CompactKpi
+                        label="Horizon"
+                        value={`${modelAnalysis.labelHorizonBars} bars`}
+                        hint="Triple-barrier logistic baseline"
+                        tone="neutral"
+                      />
+                    </div>
+                  </div>
+                </details>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: AI OPERATOR BRIEF */}
+          {activeTab === "ai" && (
+            <div className="grid gap-5 xl:grid-cols-[0.9fr_1.1fr]">
+              <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-cyan-400" />
+                  <h3 className="text-sm font-bold text-slate-100">Ask TradeFlow AI About This Run</h3>
+                </div>
+                <p className="mt-1 text-xs text-slate-400">
+                  The AI reads this exact backtest, walk-forward result, and any trade you clicked in Replay.
+                </p>
+                <textarea
+                  value={backtestMessage}
+                  onChange={(e) => setBacktestMessage(e.target.value)}
+                  className="mt-3 min-h-28 w-full rounded-2xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                />
+                <div className="mt-3 flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setIsPlaying((current) => !current)}
-                    className="rounded-2xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-sm font-semibold text-cyan-100"
+                    disabled={backtestChatMutation.isPending}
+                    onClick={() => submitBacktestQuestion({ message: backtestMessage })}
+                    className="rounded-xl bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
-                    {isPlaying ? "Pause Replay" : "Play Replay"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPlaying(false);
-                      setPlaybackIndex(0);
-                    }}
-                    className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-                  >
-                    Restart
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPlaying(false);
-                      setPlaybackIndex(Math.max(0, playbackIndex - 1));
-                    }}
-                    className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-                  >
-                    Step Back
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPlaying(false);
-                      setPlaybackIndex(Math.min(chartData.length - 1, playbackIndex + 1));
-                    }}
-                    className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-                  >
-                    Step Forward
+                    {backtestChatMutation.isPending ? "Analyzing..." : "Generate Brief"}
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       submitBacktestQuestion({
-                        message: buildReplayMomentPrompt(playbackTime, playbackIndex, playedTrades.length),
-                        replayTime: playbackTime,
-                        playbackIndex,
+                        message: "What single parameter or pair filter would improve this strategy most?",
                       })
                     }
-                    disabled={!playbackTime}
-                    className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm font-semibold text-amber-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:border-cyan-500/40"
                   >
-                    Explain Current Replay Moment
+                    Suggest Next Test
                   </button>
                 </div>
-              </div>
-
-              <div className="mt-5">
-                <input
-                  aria-label="Replay progress"
-                  type="range"
-                  min={0}
-                  max={Math.max(0, chartData.length - 1)}
-                  value={Math.min(playbackIndex, Math.max(0, chartData.length - 1))}
-                  onChange={(event) => {
-                    setIsPlaying(false);
-                    setPlaybackIndex(Number(event.target.value));
-                  }}
-                  className="h-2 w-full cursor-pointer appearance-none rounded-full bg-slate-800 accent-emerald-300"
-                />
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
-                  <span>
-                    Replay bar {Math.min(playbackIndex + 1, chartData.length)} of {chartData.length}
-                  </span>
-                  <span>{playbackTime ? new Date(playbackTime).toLocaleString() : "No candle loaded"}</span>
-                  <span>{playedTrades.length} trade events revealed</span>
-                </div>
-              </div>
-            </section>
-          ) : null}
-
-          <CandlestickChart
-            data={chartData}
-            trades={latestBacktest?.trades ?? []}
-            playbackIndex={latestBacktest ? playbackIndex : undefined}
-            selectedTradeId={selectedReplayTrade?.id ?? undefined}
-            onTradeSelect={(trade) => {
-              setSelectedReplayTradeId(trade.id);
-              setBacktestMessage(buildTradePrompt(trade));
-            }}
-          />
-        </div>
-
-        <div className="space-y-6">
-          {latestBacktest ? (
-            <>
-              <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-                <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Replay Snapshot</p>
-                <div className="mt-4 space-y-3 text-sm text-slate-300">
-                  <p>Current candle: {playbackTime ? new Date(playbackTime).toLocaleString() : "Not loaded yet"}</p>
-                  <p>Visible trade events: {playedTrades.length}</p>
-                  <p>Closed trades in final run: {metrics?.totalTrades ?? 0}</p>
-                  <p>Ending balance if you finish the run: ${metrics?.endingBalance.toFixed(2) ?? "0.00"}</p>
-                </div>
-                {selectedReplayTrade ? (
-                  <div className="mt-5 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4">
-                    <p className="text-xs uppercase tracking-[0.18em] text-amber-200">Selected Trade</p>
-                    <div className="mt-3 space-y-2 text-sm text-amber-50">
-                      <p>
-                        {selectedReplayTrade.type.toUpperCase()} at ${selectedReplayTrade.price.toFixed(2)}
-                      </p>
-                      <p>{new Date(selectedReplayTrade.time).toLocaleString()}</p>
-                      <p>{selectedReplayTrade.reason}</p>
-                    </div>
-                    <div className="mt-4 flex flex-wrap gap-3">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          submitBacktestQuestion({
-                            message: buildTradePrompt(selectedReplayTrade),
-                            tradeId: selectedReplayTrade.id,
-                            replayTime: playbackTime,
-                            playbackIndex,
-                          })
-                        }
-                        className="rounded-2xl bg-amber-300 px-4 py-3 text-sm font-semibold text-slate-950"
-                      >
-                        Explain Selected Trade
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedReplayTradeId(null);
-                          setBacktestMessage(DEFAULT_BACKTEST_BRIEF);
-                        }}
-                        className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-sm text-slate-200"
-                      >
-                        Clear Selection
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300">
-                    Click a marker on the chart or choose a trade below to ask the assistant why that decision happened.
-                  </div>
+                {backtestChatMutation.error && (
+                  <p className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                    {(backtestChatMutation.error as Error).message}
+                  </p>
                 )}
               </section>
 
-              <section className="rounded-[2rem] border border-slate-800 bg-slate-950/80 p-6">
-                <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Execution log</p>
-                <div className="mt-4 space-y-3">
-                  {playedTrades.slice(-8).map((trade) => (
-                    <div
-                      key={trade.id}
-                      className={`rounded-2xl border p-4 ${
-                        selectedReplayTrade?.id === trade.id
-                          ? "border-amber-400/50 bg-amber-500/10"
-                          : "border-slate-800 bg-slate-900/60"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className={trade.type === "buy" ? "text-emerald-300" : "text-sky-300"}>{trade.type.toUpperCase()}</span>
-                        <span>${trade.price.toFixed(2)}</span>
-                      </div>
-                      <p className="mt-2 text-xs uppercase tracking-[0.16em] text-slate-500">{new Date(trade.time).toLocaleString()}</p>
-                      <p className="mt-2 text-sm text-slate-400">{trade.reason}</p>
-                      <div className="mt-4 flex flex-wrap gap-3">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedReplayTradeId(trade.id);
-                            setBacktestMessage(buildTradePrompt(trade));
-                          }}
-                          className="rounded-2xl border border-slate-700 bg-slate-950/70 px-3 py-2 text-xs text-slate-200"
+              <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5">
+                <div className="flex items-center gap-2 border-b border-slate-800/80 pb-2.5">
+                  <Bot className="h-4 w-4 text-cyan-400" />
+                  <h3 className="text-sm font-bold text-slate-100">Operator Conversation</h3>
+                </div>
+                <div className="mt-3 max-h-[380px] space-y-3 overflow-y-auto pr-1">
+                  {(backtestChatMutation.data?.messages ?? []).filter((m) => m.role !== "tool").length > 0 ? (
+                    (backtestChatMutation.data?.messages ?? [])
+                      .filter((m) => m.role !== "tool")
+                      .map((entry) => (
+                        <div
+                          key={entry.id}
+                          className={`rounded-xl border p-3.5 text-xs ${
+                            entry.role === "user"
+                              ? "border-cyan-800/50 bg-cyan-950/30 text-cyan-100"
+                              : "border-slate-800 bg-slate-900/70 text-slate-100"
+                          }`}
                         >
-                          Select Trade
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedReplayTradeId(trade.id);
-                            submitBacktestQuestion({
-                              message: buildTradePrompt(trade),
-                              tradeId: trade.id,
-                              replayTime: playbackTime,
-                              playbackIndex,
-                            });
-                          }}
-                          className="rounded-2xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-100"
-                        >
-                          Explain This Trade
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  {playedTrades.length === 0 ? (
-                    <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-400">
-                      No trades have been revealed at the current replay position yet.
-                    </div>
-                  ) : null}
+                          <p className="mb-1 text-[10px] font-bold uppercase text-slate-400">
+                            {entry.role === "user" ? "You" : "TradeFlow AI"}
+                          </p>
+                          {entry.role === "assistant" ? (
+                            <MarkdownRenderer content={entry.content} />
+                          ) : (
+                            <p className="whitespace-pre-wrap">{entry.content}</p>
+                          )}
+                        </div>
+                      ))
+                  ) : (
+                    <p className="rounded-xl border border-dashed border-slate-800 p-5 text-center text-xs text-slate-500">
+                      Click <strong>Generate Brief</strong> to get a plain-English diagnosis of this run.
+                    </p>
+                  )}
                 </div>
               </section>
-            </>
-          ) : null}
-        </div>
-      </section>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }
 
+function CompactKpi({
+  label,
+  value,
+  hint,
+  tone = "neutral",
+}: {
+  label: string;
+  value: string;
+  hint: string;
+  tone?: "positive" | "negative" | "neutral";
+}) {
+  const color =
+    tone === "positive"
+      ? "text-emerald-400"
+      : tone === "negative"
+        ? "text-rose-400"
+        : "text-slate-100";
+  return (
+    <div className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-4">
+      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{label}</p>
+      <p className={`mt-1 font-mono text-2xl font-black ${color}`}>{value}</p>
+      <p className="mt-1 text-[11px] text-slate-500">{hint}</p>
+    </div>
+  );
+}
 
-function buildBacktestInterpretation(metrics: BacktestMetrics, walkForward?: BacktestWalkForward, modelAnalysis?: BacktestModelAnalysis) {
-  const lines = [];
+function EquityCurveChart({
+  points,
+  startingBalance,
+}: {
+  points: EquityPoint[];
+  startingBalance: number;
+}) {
+  if (!points || points.length < 2) {
+    return (
+      <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-slate-800 text-xs text-slate-500">
+        No equity curve points recorded for this run.
+      </div>
+    );
+  }
 
-  if (metrics.excessReturnPct >= 0) {
-    lines.push(`The strategy beat buy-and-hold by ${metrics.excessReturnPct.toFixed(2)} percentage points in this window, which is the first thing to care about.`);
+  const values = points.map((p) => p.value);
+  const minVal = Math.min(startingBalance, ...values);
+  const maxVal = Math.max(startingBalance, ...values);
+  const span = Math.max(maxVal - minVal, startingBalance * 0.01 || 1);
+  const padY = span * 0.1;
+  const lo = minVal - padY;
+  const hi = maxVal + padY;
+
+  const width = 760;
+  const height = 190;
+  const toX = (i: number) => (i / Math.max(1, points.length - 1)) * width;
+  const toY = (v: number) => height - ((v - lo) / (hi - lo)) * height;
+
+  const polyline = points.map((p, i) => `${toX(i).toFixed(1)},${toY(p.value).toFixed(1)}`).join(" ");
+  const baselineY = toY(startingBalance);
+  const isUp = (points[points.length - 1]?.value ?? startingBalance) >= startingBalance;
+  const stroke = isUp ? "#34d399" : "#fb7185";
+
+  return (
+    <div className="w-full overflow-hidden">
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-48 w-full">
+        <line
+          x1={0}
+          x2={width}
+          y1={baselineY}
+          y2={baselineY}
+          stroke="#475569"
+          strokeDasharray="5 5"
+          strokeWidth={1.2}
+        />
+        <polyline fill="none" stroke={stroke} strokeWidth={2.2} points={polyline} />
+      </svg>
+      <div className="mt-1.5 flex items-center justify-between text-[10px] font-mono text-slate-500">
+        <span>{new Date(points[0]!.time).toLocaleDateString()}</span>
+        <span>Peak: ${maxVal.toFixed(2)} · Low: ${minVal.toFixed(2)}</span>
+        <span>{new Date(points[points.length - 1]!.time).toLocaleDateString()}</span>
+      </div>
+    </div>
+  );
+}
+
+function evaluateBacktestVerdict(metrics: BacktestMetrics, symbol: string) {
+  if (metrics.totalTrades === 0) {
+    return {
+      level: "fail" as const,
+      badge: "NO TRADES",
+      headline: `No aligned setups fired on ${symbol} in this window.`,
+      detail: "Increase History Bars to 1,500–3,000 or test a more directional pair (e.g. USD/JPY, NZD/USD, XAU/USD).",
+    };
+  }
+  if (metrics.totalProfit > 0 && metrics.profitFactor >= 1.25 && metrics.totalTrades >= 15 && metrics.maxDrawdownPct <= 15) {
+    return {
+      level: "pass" as const,
+      badge: "PASS · READY FOR DEMO / CENT",
+      headline: `Positive edge verified on ${symbol} (PF ${metrics.profitFactor.toFixed(2)} across ${metrics.totalTrades} trades).`,
+      detail: `Each trade averaged ${formatMoney(metrics.expectancy)} after spread/fees with controlled ${metrics.maxDrawdownPct.toFixed(1)}% max drawdown.`,
+    };
+  }
+  if (metrics.totalProfit > 0 && metrics.profitFactor >= 1.0) {
+    return {
+      level: "marginal" as const,
+      badge: "EARLY / MARGINAL",
+      headline:
+        metrics.totalTrades < 15
+          ? `Profitable so far, but only ${metrics.totalTrades} closed trades — too small a sample.`
+          : `Slightly profitable (PF ${metrics.profitFactor.toFixed(2)}), but edge is thin.`,
+      detail: "Test 3,000 bars and compare +1R Breakeven ON vs OFF before trusting this pair with real money.",
+    };
+  }
+  return {
+    level: "fail" as const,
+    badge: "DO NOT TRADE YET",
+    headline: `Strategy lost ${formatMoney(metrics.totalProfit)} on ${symbol} (PF ${metrics.profitFactor.toFixed(2)}).`,
+    detail: "This pair/timeframe did not show positive expectancy here. Test another pair or toggle +1R Breakeven OFF to see if stops were clipped early.",
+  };
+}
+
+function buildPlainTakeaways(
+  metrics: BacktestMetrics,
+  symbol: string,
+  walkForward?: BacktestWalkForward,
+  diagnostics?: DiagnosticsBag,
+): string[] {
+  const lines: string[] = [];
+  const isFx = isForexSymbol(symbol);
+
+  if (metrics.totalTrades < 15) {
+    lines.push(
+      `Sample size warning: only ${metrics.totalTrades} closed trades fired. Increase History Bars to 1,500–3,000 before drawing firm conclusions.`,
+    );
   } else {
-    lines.push(`The strategy lagged buy-and-hold by ${Math.abs(metrics.excessReturnPct).toFixed(2)} percentage points, so this run is not attractive yet even though some internal stats look clean.`);
+    lines.push(
+      `Over ${metrics.totalTrades} trades, the strategy averaged ${formatMoney(metrics.expectancy)} per trade (Win Rate ${metrics.winRate.toFixed(1)}%, Profit Factor ${metrics.profitFactor.toFixed(2)}).`,
+    );
+  }
+
+  if (!isFx) {
+    if (metrics.excessReturnPct >= 0) {
+      lines.push(
+        `Beat buy-and-hold by +${metrics.excessReturnPct.toFixed(2)} percentage points while staying in the market only ${metrics.exposureTimePct.toFixed(0)}% of the time.`,
+      );
+    } else {
+      lines.push(
+        `Lagged passive buy-and-hold by ${Math.abs(metrics.excessReturnPct).toFixed(2)} percentage points (common when risking 1% per trade during a one-way crypto bull run).`,
+      );
+    }
+  } else {
+    lines.push(
+      `Forex pairs are traded both LONG and SHORT with fixed % risk sizing, so judge this run by Profit Factor (≥ 1.25), Expectancy (> $0), and Max Drawdown rather than buy-and-hold.`,
+    );
+  }
+
+  if (diagnostics?.excursion?.count && (diagnostics.excursion.losersThatReachedPlus1R ?? 0) > 0) {
+    lines.push(
+      `${diagnostics.excursion.losersThatReachedPlus1R} of ${diagnostics.excursion.count} trades reached +1R profit before turning into losses — A/B test +1R Breakeven ON vs OFF.`,
+    );
   }
 
   if (walkForward?.available) {
-    if (walkForward.verdict === "pass") {
-      lines.push(`The out-of-sample walk-forward check is encouraging: average test-window excess return was ${walkForward.averageTestExcessReturnPct.toFixed(2)}% and the strategy beat the benchmark in ${walkForward.benchmarkBeatRatePct.toFixed(2)}% of windows.`);
-    } else if (walkForward.verdict === "mixed") {
-      lines.push(`The walk-forward result is mixed: the strategy still needs improvement because average out-of-sample excess return was ${walkForward.averageTestExcessReturnPct.toFixed(2)}% across ${walkForward.windowCount} windows.`);
-    } else {
-      lines.push(`The walk-forward result is weak: once the window rolled forward, average out-of-sample excess return fell to ${walkForward.averageTestExcessReturnPct.toFixed(2)}%, so the edge is not robust yet.`);
-    }
-  } else {
-    lines.push("Walk-forward validation is not available yet for this run, so we only have an in-sample view of the strategy.");
+    lines.push(
+      `Walk-forward check across ${walkForward.windowCount} unseen windows: ${walkForward.profitableWindowPct.toFixed(0)}% profitable (avg ${walkForward.averageTestReturnPct >= 0 ? "+" : ""}${walkForward.averageTestReturnPct.toFixed(2)}%).`,
+    );
   }
-
-  if (modelAnalysis?.available) {
-    lines.push(`The baseline model currently leans ${modelAnalysis.signal.action.toUpperCase()} with ${modelAnalysis.signal.probabilityUpPct.toFixed(2)}% upside probability and ${modelAnalysis.performance.testAccuracyPct.toFixed(2)}% held-out accuracy, so use it as a second opinion rather than blind authority.`);
-  } else {
-    lines.push("The model-analysis layer is not available for this run, so there is no learned-signal cross-check yet.");
-  }
-
-  lines.push(`Sharpe ${metrics.sharpeRatio.toFixed(2)} and drawdown ${metrics.maxDrawdownPct.toFixed(2)}% describe the ride quality: higher Sharpe and lower drawdown mean smoother returns.`);
-
-  if (metrics.totalTrades < 8) {
-    lines.push(`Only ${metrics.totalTrades} closed trades were taken, so win rate ${metrics.winRate.toFixed(2)}% and expectancy $${metrics.expectancy.toFixed(2)} are still a small sample.`);
-  } else {
-    lines.push(`Win rate ${metrics.winRate.toFixed(2)}%, profit factor ${metrics.profitFactor.toFixed(2)}, and expectancy $${metrics.expectancy.toFixed(2)} show whether each completed trade is pulling its weight.`);
-  }
-
-  lines.push(`Exposure time ${metrics.exposureTimePct.toFixed(2)}% means the agent spent most of the period waiting rather than holding risk, which can be good or bad depending on how much return it missed.`);
 
   return lines;
-}
-
-function buildStrategyNotes(agent: AgentConfig | null) {
-  const enabledStrategies = agent?.strategies.filter((strategy) => strategy.enabled) ?? [];
-  if (enabledStrategies.length === 0) {
-    return [
-      {
-        title: "No active strategy rules",
-        body: "Enable at least one strategy template before you expect the backtest engine to produce entries and exits.",
-      },
-    ];
-  }
-
-  return enabledStrategies.map((strategy) => {
-    if (strategy.id === "trend-following") {
-      return {
-        title: "Trend Following",
-        body: "Buys when the 9-period EMA crosses above the 21-period EMA, and exits when the fast EMA crosses back below the slow EMA.",
-      };
-    }
-    if (strategy.id === "mean-reversion") {
-      return {
-        title: "Mean Reversion",
-        body: "Buys when price closes below the lower Bollinger Band while RSI is under 35, then exits when price stretches above the upper band or RSI rises above 65.",
-      };
-    }
-
-    return {
-      title: strategy.name,
-      body: strategy.description,
-    };
-  });
 }
 
 function buildReplayMomentPrompt(playbackTime?: string, playbackIndex?: number, revealedTrades = 0) {
   if (!playbackTime) {
     return "Explain this replay moment. What had the strategy seen so far, and what should I notice here?";
   }
-
   return `Explain this replay moment at ${new Date(playbackTime).toLocaleString()} on replay bar ${playbackIndex ?? 0}. What had the strategy seen so far, what was the latest revealed trade, and what should I notice here? ${revealedTrades} trade events were already visible.`;
 }
 
-function buildTradePrompt(trade: ExecutedTrade) {
-  return `Explain this ${trade.type.toUpperCase()} trade at ${new Date(trade.time).toLocaleString()} around $${trade.price.toFixed(2)}. Why did the strategy act here, what did it likely know at that point, and what should I notice about the outcome?`;
+function buildTradePrompt(trade: ExecutedTrade, symbol: string) {
+  return `Explain this ${trade.type.toUpperCase()} trade on ${symbol} at ${new Date(trade.time).toLocaleString()} around ${formatAssetPrice(trade.price, symbol)}. Why did the strategy act here and what can we learn from the outcome?`;
 }
 
 function formatWalkForwardVerdict(verdict: string) {
-  if (verdict === "pass") {
-    return "Out-of-sample pass";
-  }
-  if (verdict === "mixed") {
-    return "Mixed evidence";
-  }
-  if (verdict === "fail") {
-    return "Fails out-of-sample";
-  }
-  if (verdict === "insufficient_data") {
-    return "More data needed";
-  }
+  if (verdict === "pass") return "Out-of-sample pass";
+  if (verdict === "mixed") return "Mixed evidence";
+  if (verdict === "fail") return "Fails out-of-sample";
+  if (verdict === "insufficient_data") return "More data needed";
   return "Unavailable";
-}
-
-function modelSignalTone(action: BacktestModelAnalysis["signal"]["action"]) {
-  if (action === "buy") {
-    return "positive" as const;
-  }
-  if (action === "sell") {
-    return "warning" as const;
-  }
-  return "neutral" as const;
 }

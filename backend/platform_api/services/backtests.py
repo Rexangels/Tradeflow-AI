@@ -59,6 +59,9 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
         "atrStopMultiplier": raw_settings.get("atrStopMultiplier", 1.5),
         "rewardRiskMultiple": raw_settings.get("rewardRiskMultiple", 2.0),
         "allowShort": raw_settings.get("allowShort", True),
+        "breakevenAt1R": raw_settings.get("breakevenAt1R", True),
+        "oppositeSignalExit": raw_settings.get("oppositeSignalExit", False),
+        "sessionFilter": raw_settings.get("sessionFilter", "all"),
     }
     agent = payload["agent"].copy()
     agent["id"] = str(agent.get("id") or uuid4())
@@ -79,6 +82,8 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
         diagnostics["monteCarlo"] = _monte_carlo_summary(closed_profits)
         diagnostics["sensitivity"] = _sensitivity_grid(symbol, timeframe, agent, settings, validated_candles)
         diagnostics["excursion"] = result.get("excursionStats", {})
+        diagnostics["triggerBreakdown"] = result.get("triggerBreakdown", {})
+        diagnostics["parityMode"] = result.get("regimeStats", {}).get("parityMode", "single_tf_proxy")
     warnings = list(walk_forward["warnings"])
     if use_trend:
         mc = diagnostics.get("monteCarlo", {})
@@ -381,11 +386,57 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
     #   Notional must fit within cash*size_frac as a margin proxy.
     #   Equity = cash + qty * (entry - current_price).
 
+    # Decide whether we have enough completed bars to run true live-parity MTF resampling:
+    # - On 15m candles with >= 400 bars: resample 4x -> H1 and 16x -> H4 and run evaluate_trend_breakout + classify_regime.
+    # - Otherwise: run single_timeframe_signal + 4x HTF contra-veto proxy.
+    use_true_mtf = timeframe == "15m" and len(candles) >= 400
+    parity_mode = "mtf_h4_h1_m15" if use_true_mtf else "single_tf_proxy"
+    opposite_signal_exit = bool(settings.get("oppositeSignalExit", False))
+
     for sig_idx in range(warmup, len(candles) - 1):
         exe_bar = candles[sig_idx + 1]
+        history = candles[: sig_idx + 1]
         # Pure signal on completed bars only (no lookahead into exe_bar).
         try:
-            sig = single_timeframe_signal(candles[: sig_idx + 1], symbol=norm_sym, include_votes=False)
+            if use_true_mtf and len(history) >= 320:
+                from .regime import classify_regime
+                from .trend_breakout import (
+                    _calculate_atr as _tb_atr,
+                    _calculate_ema as _tb_ema,
+                    evaluate_trend_breakout,
+                )
+
+                h1_bars = _resample_higher_timeframe(history, factor=4)
+                h4_bars = _resample_higher_timeframe(history, factor=16)
+                mtf_eval = evaluate_trend_breakout(norm_sym, h4_bars, h1_bars, history)
+                h4_closes = [float(c["close"]) for c in h4_bars]
+                h4_e50 = _tb_ema(h4_closes, 50)
+                h4_atr_raw = _tb_atr(h4_bars, 14)
+                h4_atr_series = [v for v in h4_atr_raw if v == v]
+                reg = classify_regime(
+                    ema20=mtf_eval["h4"]["indicators"]["ema20"],
+                    ema50=mtf_eval["h4"]["indicators"]["ema50"],
+                    ema200=mtf_eval["h4"]["indicators"]["ema200"],
+                    price=mtf_eval["h4"]["price"],
+                    atr=mtf_eval["h4"]["atr"],
+                    atr_series=h4_atr_series,
+                    ema50_series=h4_e50,
+                    pip_size=spec["pip_size"],
+                )
+                regime_name = reg["regime"]
+                allowed_side = mtf_eval["side"] if (mtf_eval["is_aligned"] and regime_name == "trending") else None
+                sig = {
+                    "direction": mtf_eval["m15"]["direction"],
+                    "side": allowed_side,
+                    "confidence": mtf_eval["m15"]["confidence"],
+                    "macro_bias": mtf_eval["macro_bias_4h"],
+                    "regime": regime_name,
+                    "atr_distance": mtf_eval["m15"]["atr_distance"],
+                    "trigger_type": mtf_eval["m15"].get("trigger_type", "none"),
+                }
+            else:
+                sig = single_timeframe_signal(history, symbol=norm_sym, include_votes=False)
+                sig.setdefault("trigger_type", "trend_momentum")
         except Exception:
             continue
         if sig["regime"] == "trending":
@@ -426,10 +477,11 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                 elif tp_hit:
                     exited = position["tp"] + half_spread + position["tp"] * slip
                     exit_reason = f"take-profit {rr_mult}R (trend-breakout-v1 {STRATEGY_VERSION})"
-            # Opposite-signal exit at open (before SL/TP if both? SL takes precedence
-            # only if already hit; otherwise opposite signal closes at open).
-            opposite = (position["side"] == "long" and sig.get("side") == "sell") or (
-                position["side"] == "short" and sig.get("side") == "buy"
+            # Opposite-signal exit (off by default to match live bracket-only management;
+            # enable via settings['oppositeSignalExit'] = True to A/B test).
+            opposite = opposite_signal_exit and (
+                (position["side"] == "long" and sig.get("side") == "sell")
+                or (position["side"] == "short" and sig.get("side") == "buy")
             )
             if exited is None and opposite:
                 if position["side"] == "long":
@@ -463,6 +515,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                     "feePaid": _round(exit_fee),
                     "profit": _round(net),
                     "reason": exit_reason,
+                    "triggerType": position.get("trigger_type", "unknown"),
                     "mfe": _round(position.get("mfe", 0.0)),
                     "mae": _round(position.get("mae", 0.0)),
                     "mfeR": _round(position.get("mfe", 0.0) / sl_d) if sl_d else 0,
@@ -481,13 +534,21 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                         position["sl"] = min(position["sl"], position["entry"] - half_spread - position["entry"] * slip)
                     position["be_moved"] = True
 
-        # 2) New entry at execution-bar open if flat and signal aligned (with HTF 4x structural check).
+        # 2) New entry at execution-bar open if flat and signal aligned (with HTF 4x structural check in proxy mode).
         if position is None:
             side = sig.get("side")  # buy/sell or None (vetoed)
-            if side is not None and len(candles[: sig_idx + 1]) >= 80:
+            session_filter = str(settings.get("sessionFilter") or "all").lower()
+            if side is not None and session_filter == "london_ny" and not spec["is_crypto"]:
+                try:
+                    bar_hour = trade_timestamp(str(exe_bar["time"])).hour
+                    if not (7 <= bar_hour < 20):
+                        side = None
+                except Exception:
+                    pass
+            if not use_true_mtf and side is not None and len(history) >= 80:
                 from .trend_breakout import _calculate_ema as _htf_ema, h4_bias as _htf_bias
 
-                htf_bars = _resample_higher_timeframe(candles[: sig_idx + 1], factor=4)
+                htf_bars = _resample_higher_timeframe(history, factor=4)
                 if len(htf_bars) >= 20:
                     htf_closes = [c["close"] for c in htf_bars]
                     htf_e50 = _htf_ema(htf_closes, min(50, max(2, len(htf_closes) - 1)))[-1]
@@ -562,6 +623,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                 "entry_fee": entry_fee,
                 "notional": notional,
                 "entry_time": exe_bar["time"],
+                "trigger_type": sig.get("trigger_type", "trend_momentum"),
                 "mfe": 0.0,
                 "mae": 0.0,
             }
@@ -626,6 +688,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             "feePaid": _round(exit_fee),
             "profit": _round(net),
             "reason": f"end of data (trend-breakout-v1 {STRATEGY_VERSION})",
+            "triggerType": position.get("trigger_type", "unknown"),
             "mfe": _round(position.get("mfe", 0.0)),
             "mae": _round(position.get("mae", 0.0)),
             "mfeR": _round(position.get("mfe", 0.0) / sl_d) if sl_d else 0,
@@ -650,6 +713,17 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
     expectancy = _calculate_expectancy(closed_round_trips)
     exposure = _round((bars_in_market / max(1, len(equity_curve))) * 100)
     excursion = _summarize_excursions(closed_round_trips)
+    trigger_breakdown: dict[str, dict] = {}
+    for t in closed_round_trips:
+        trig = str(t.get("triggerType") or "unknown")
+        bucket = trigger_breakdown.setdefault(trig, {"trades": 0, "wins": 0, "netProfit": 0.0})
+        bucket["trades"] += 1
+        prof = float(t.get("profit", 0.0) or 0.0)
+        if prof > 0:
+            bucket["wins"] += 1
+        bucket["netProfit"] = _round(bucket["netProfit"] + prof)
+    for bucket in trigger_breakdown.values():
+        bucket["winRatePct"] = _round((bucket["wins"] / bucket["trades"]) * 100.0) if bucket["trades"] else 0.0
 
     return {
         "id": str(uuid4()),
@@ -679,8 +753,10 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             "rangeBars": range_bars,
             "blockedByRegime": blocked_by_regime,
             "strategyVersion": STRATEGY_VERSION,
+            "parityMode": parity_mode,
         },
         "excursionStats": excursion,
+        "triggerBreakdown": trigger_breakdown,
     }
 
 

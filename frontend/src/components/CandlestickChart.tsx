@@ -24,6 +24,24 @@ export function CandlestickChart({
   const svgRef = useRef<SVGSVGElement>(null);
   const [visibleCount, setVisibleCount] = useState(DEFAULT_VISIBLE_CANDLES);
   const [windowEnd, setWindowEnd] = useState(0);
+  const [containerWidth, setContainerWidth] = useState(0);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const updateWidth = () => {
+      const next = Math.max(0, Math.floor(el.clientWidth - 32));
+      if (next > 0) {
+        setContainerWidth(next);
+      }
+    };
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (data.length === 0) {
@@ -77,9 +95,9 @@ export function CandlestickChart({
       return;
     }
 
-    const width = containerRef.current.clientWidth || 900;
-    const margin = { top: 20, right: 24, bottom: 48, left: 60 };
-    const chartWidth = width - margin.left - margin.right;
+    const width = containerWidth || Math.max(320, (containerRef.current.clientWidth || 720) - 32);
+    const margin = { top: 20, right: 20, bottom: 48, left: 56 };
+    const chartWidth = Math.max(120, width - margin.left - margin.right);
     const chartHeight = height - margin.top - margin.bottom;
     const svg = d3.select(svgRef.current);
     svg.selectAll("*").remove();
@@ -190,7 +208,7 @@ export function CandlestickChart({
         .attr("stroke-dasharray", "4 4")
         .attr("opacity", 0.4);
     }
-  }, [clampedPlaybackIndex, height, onTradeSelect, selectedTradeId, visibleEntries, visibleTrades]);
+  }, [clampedPlaybackIndex, containerWidth, height, onTradeSelect, selectedTradeId, visibleEntries, visibleTrades]);
 
   const canZoomIn = clampedVisibleCount > minimumVisible;
   const canZoomOut = clampedVisibleCount < data.length;
@@ -198,7 +216,7 @@ export function CandlestickChart({
   const canPanRight = clampedWindowEnd < data.length;
 
   return (
-    <div ref={containerRef} className="rounded-3xl border border-slate-800 bg-slate-950/80 p-4">
+    <div ref={containerRef} className="min-w-0 max-w-full overflow-hidden rounded-3xl border border-slate-800 bg-slate-950/80 p-4">
       <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <button

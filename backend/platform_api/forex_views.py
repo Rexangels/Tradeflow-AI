@@ -484,3 +484,123 @@ class AlignmentScanView(APIView):
         result = AlignmentScannerService.scan(symbols)
         return Response(result)
 
+
+class TradingBotStatusView(APIView):
+    """
+    Live Autonomous Bot Heartbeat, 1-Click Start/Stop, & Kill-Switch Control.
+    GET  /trading/bot-status -> returns worker health, last tick, kill-switch & mode
+    POST /trading/bot-status -> supports action ("start" | "stop"), autoTradeEnabled, mode ("swing" | "intraday")
+    """
+    permission_classes = [IsTradeflowAdmin]
+
+    def get(self, request):
+        from .services.trading_bot import TradingBotManager
+
+        return Response(TradingBotManager.get_status())
+
+    def post(self, request):
+        from .services.trading_bot import TradingBotManager
+
+        action = str(request.data.get("action") or "").lower().strip()
+        raw_mode = request.data.get("mode")
+        raw_auto = request.data.get("autoTradeEnabled")
+
+        if action == "start":
+            status_payload = TradingBotManager.start(
+                auto_trade=bool(raw_auto) if raw_auto is not None else True,
+                mode=str(raw_mode) if raw_mode is not None else None,
+            )
+            return Response(status_payload)
+
+        if action == "stop":
+            status_payload = TradingBotManager.stop()
+            return Response(status_payload)
+
+        TradingBotManager.update_config(
+            auto_trade_enabled=bool(raw_auto) if raw_auto is not None else None,
+            mode=str(raw_mode) if raw_mode is not None else None,
+        )
+        return Response(TradingBotManager.get_status())
+
+
+class StrategyScreenerView(APIView):
+    """
+    Fast O(N) 4-Playbook × Multi-Pair Out-of-Sample Edge Screener.
+    POST /trading/strategy-screener
+    """
+    permission_classes = [IsTradeflowAdmin]
+
+    def post(self, request):
+        from .services.ai_orchestrator import _get_scan_universe
+        from .services.strategy_screener import screen_strategy_edge
+
+        data = request.data or {}
+        raw_symbols = data.get("symbols")
+        if isinstance(raw_symbols, list) and raw_symbols:
+            symbols = [str(s).strip() for s in raw_symbols if str(s).strip()]
+        else:
+            symbols = _get_scan_universe(limit=14)
+
+        timeframe = str(data.get("timeframe") or "15m").strip()
+        if timeframe not in ("5m", "15m", "1h", "4h"):
+            timeframe = "15m"
+        limit = max(300, min(5000, int(data.get("limit") or 1500)))
+        starting_balance = max(10.0, float(data.get("startingBalance") or 500.0))
+        risk_pct = max(0.001, min(0.05, float(data.get("riskPct") or 0.01)))
+        atr_mult = max(0.5, min(4.0, float(data.get("atrStopMultiplier") or 1.5)))
+        rr_mult = max(1.0, min(4.0, float(data.get("rewardRiskMultiple") or 2.0)))
+        breakeven_at_1r = bool(data.get("breakevenAt1R", True))
+        session_filter = str(data.get("sessionFilter") or "london_ny").lower()
+        if session_filter not in ("all", "london_ny"):
+            session_filter = "london_ny"
+
+        report = screen_strategy_edge(
+            symbols=symbols,
+            timeframe=timeframe,
+            limit=limit,
+            starting_balance=starting_balance,
+            risk_pct=risk_pct,
+            atr_mult=atr_mult,
+            rr_mult=rr_mult,
+            breakeven_at_1r=breakeven_at_1r,
+            session_filter=session_filter,
+        )
+        report["generatedAt"] = timezone.now().isoformat()
+        return Response(report)
+
+
+class StrategyScreenerPromoteView(APIView):
+    """
+    Promote PASS pairs from the Edge Screener directly into the Auto-Bot watchlist.
+    POST /trading/strategy-screener/promote
+    """
+    permission_classes = [IsTradeflowAdmin]
+
+    def post(self, request):
+        from .models import AppSetting
+
+        data = request.data or {}
+        raw_symbols = data.get("symbols") or []
+        if not isinstance(raw_symbols, list) or not raw_symbols:
+            raise ValidationError({"symbols": "At least one passing symbol is required to promote."})
+
+        promoted = [format_display_symbol(str(s)) for s in raw_symbols if str(s).strip()]
+        pause_others = bool(data.get("pauseOthers", True))
+
+        if pause_others:
+            ForexPairConfig.objects.exclude(symbol__in=promoted).update(is_watched=False)
+
+        for sym in promoted:
+            pair, _ = ForexPairConfig.objects.get_or_create(symbol=sym)
+            pair.is_watched = True
+            pair.save(update_fields=["is_watched", "updated_at"])
+
+        profile = {
+            "promotedSymbols": promoted,
+            "playbook": str(data.get("playbook") or "trend_pullback"),
+            "sessionFilter": str(data.get("sessionFilter") or "london_ny"),
+            "promotedAt": timezone.now().isoformat(),
+        }
+        AppSetting.objects.update_or_create(key="active_strategy_profile", defaults={"value": profile})
+        return Response({"success": True, **profile})
+

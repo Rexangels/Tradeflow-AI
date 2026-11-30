@@ -29,6 +29,9 @@ def build_database_config():
         return {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",
+            "OPTIONS": {
+                "timeout": 20,
+            },
         }
 
     parsed = urlparse(database_url)

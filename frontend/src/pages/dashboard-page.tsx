@@ -8,10 +8,12 @@ import {
   Compass,
   Cpu,
   MessageSquarePlus,
+  Play,
   RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   TrendingUp,
   Zap,
 } from "lucide-react";
@@ -100,6 +102,23 @@ export function DashboardPage() {
     refetchInterval: 8000,
   });
 
+  const botStatusQuery = useQuery({
+    queryKey: ["trading-bot-status"],
+    queryFn: api.getTradingBotStatus,
+    refetchInterval: 10000,
+  });
+
+  const botConfigMutation = useMutation({
+    mutationFn: (payload: {
+      action?: "start" | "stop";
+      autoTradeEnabled?: boolean;
+      mode?: "swing" | "intraday";
+    }) => api.updateTradingBotStatus(payload),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["trading-bot-status"] });
+    },
+  });
+
   // Candlestick chart data for the active pair
   const candlesQuery = useQuery({
     queryKey: ["candles", symbol, timeframe, "dashboard"],
@@ -174,6 +193,7 @@ export function DashboardPage() {
   }, [chatMutation.data, chatHistoryQuery.data]);
 
   const account = accountQuery.data;
+  const botStatus = botStatusQuery.data;
   const pairs = pairsQuery.data ?? [];
   const positions = positionsQuery.data ?? [];
   const signals = signalsQuery.data ?? [];
@@ -233,6 +253,107 @@ export function DashboardPage() {
             >
               <RefreshCw className={`h-4 w-4 ${scanCycleMutation.isPending ? "animate-spin" : ""}`} />
               {scanCycleMutation.isPending ? "AI is Scanning Markets..." : "Run AI Scan Cycle Now"}
+            </button>
+          </div>
+        </div>
+
+        {/* Autonomous Trading Bot 1-Click Control & Kill Switch Bar */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* 1-Click Start / Stop Bot Button */}
+            <button
+              type="button"
+              disabled={botConfigMutation.isPending}
+              onClick={() =>
+                botConfigMutation.mutate({
+                  action: botStatus?.isAlive ? "stop" : "start",
+                  mode: botStatus?.mode ?? "swing",
+                  autoTradeEnabled: botStatus?.isAlive ? undefined : true,
+                })
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition-all disabled:opacity-50 ${
+                botStatus?.isAlive
+                  ? "border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                  : "bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950 shadow shadow-emerald-500/20 hover:from-emerald-300 hover:to-cyan-300"
+              }`}
+            >
+              {botStatus?.isAlive ? (
+                <>
+                  <Square className="h-3 w-3 fill-current" />
+                  Stop Bot
+                </>
+              ) : (
+                <>
+                  <Play className="h-3 w-3 fill-current" />
+                  Start Auto-Bot
+                </>
+              )}
+            </button>
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold border ${
+                botStatus?.isAlive
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-slate-800/80 text-slate-400"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  botStatus?.isAlive ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
+                }`}
+              />
+              {botStatus?.isAlive
+                ? `Running${botStatus.secondsSinceTick != null ? ` · ${botStatus.secondsSinceTick}s ago` : ""}`
+                : "Stopped"}
+            </span>
+
+            {botStatus?.isAlive ? (
+              <span className="text-[11px] text-slate-400">
+                Guardian: {botStatus.guardian?.positions_checked ?? 0} pos · {botStatus.guardian?.promoted_count ?? 0} BE/trail
+                {botStatus.lastScanOutput ? ` · ${botStatus.lastScanOutput.slice(0, 65)}` : ""}
+              </span>
+            ) : (
+              <span className="text-[11px] text-slate-400">
+                Click <strong className="text-slate-200">Start Auto-Bot</strong> to scan every 15m close &amp; protect positions every 30s.
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Mode Switcher: Swing vs Intraday */}
+            <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              {(["swing", "intraday"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={botConfigMutation.isPending}
+                  onClick={() => botConfigMutation.mutate({ mode: m })}
+                  className={`rounded-lg px-2.5 py-1 font-semibold uppercase transition-colors ${
+                    (botStatus?.mode ?? "swing") === m
+                      ? "bg-cyan-500/20 text-cyan-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
+            {/* Live Kill Switch */}
+            <button
+              type="button"
+              disabled={botConfigMutation.isPending}
+              onClick={() =>
+                botConfigMutation.mutate({ autoTradeEnabled: !(botStatus?.autoTradeEnabled ?? false) })
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-bold transition-colors ${
+                botStatus?.autoTradeEnabled
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-rose-500/20 hover:border-rose-500/40 hover:text-rose-200"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-emerald-500/15 hover:border-emerald-500/40 hover:text-emerald-300"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {botStatus?.autoTradeEnabled ? "Auto-Trade: ON" : "Auto-Trade: PAUSED"}
             </button>
           </div>
         </div>
@@ -336,10 +457,10 @@ export function DashboardPage() {
       <InstitutionalEdgeRadar symbol={symbol} />
 
       {/* 4. MAIN WORKSPACE: COPILOT CONVERSATION & LIVE TRADING DESK */}
-      <div className="grid gap-6 xl:grid-cols-[1.25fr_0.75fr]">
-        <div className="space-y-6">
+      <div className="grid gap-5 xl:grid-cols-[1.3fr_0.7fr]">
+        <div className="min-w-0 space-y-5">
           {/* TAB SWITCHER: AI Copilot Chat vs Manual Order Panel */}
-          <div className="flex items-center gap-2 border-b border-slate-800/80 pb-2">
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 pb-2">
             <button
               type="button"
               onClick={() => setActiveTab("ai-copilot")}
@@ -512,7 +633,7 @@ export function DashboardPage() {
           <PositionsTable positions={positions} isLoading={positionsQuery.isLoading} />
 
           {/* Candlestick Chart for the active pair */}
-          <section className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5 backdrop-blur">
+          <section className="min-w-0 rounded-2xl border border-slate-800/80 bg-slate-950/80 p-4 backdrop-blur">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-3 mb-4">
               <div className="flex items-center gap-2">
                 <BarChart2 className="h-4 w-4 text-cyan-400" />
@@ -526,13 +647,10 @@ export function DashboardPage() {
             </div>
             <CandlestickChart data={candles} />
           </section>
-
-          {/* Trade Audit Journal */}
-          <TradeJournalTable />
         </div>
 
         {/* RIGHT COLUMN: REAL-TIME CURRENCY WATCHLIST & SIGNALS */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-5">
           {/* Live Currency Grid */}
           <div className="rounded-2xl border border-slate-800/80 bg-slate-950/80 p-5 backdrop-blur">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-3 mb-3">
@@ -660,6 +778,9 @@ export function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* 5. FULL-WIDTH TRADE PERFORMANCE BENCHMARK & AUDIT JOURNAL (fits in one view) */}
+      <TradeJournalTable />
     </div>
   );
 }

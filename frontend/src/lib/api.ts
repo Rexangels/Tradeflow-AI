@@ -208,6 +208,66 @@ export interface TradeBenchmarkResponse {
   byMode: TradeBenchmarkGroup[];
 }
 
+export interface TradingBotStatus {
+  isAlive: boolean;
+  managedInProcess?: boolean;
+  secondsSinceTick: number | null;
+  autoTradeEnabled: boolean;
+  mode: "swing" | "intraday";
+  lastTickAt: string | null;
+  lastScanAt: string | null;
+  lastScanOutput?: string;
+  guardian: {
+    synced_closes?: number;
+    broker_connected?: boolean;
+    positions_checked?: number;
+    promoted_count?: number;
+    sync_error?: string | null;
+    guardian_error?: string | null;
+  };
+  scanError: string | null;
+  commandHint: string;
+}
+
+export interface ScreenerMetrics {
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  netProfit: number;
+  returnPct: number;
+  profitFactor: number;
+  expectancy: number;
+  maxDrawdownPct: number;
+}
+
+export interface ScreenerRow {
+  symbol: string;
+  timeframe: string;
+  dataSource: string;
+  barsChecked: number;
+  playbookId: string;
+  playbookName: string;
+  playbookRegime: string;
+  verdict: "PASS" | "MARGINAL" | "FAIL";
+  full: ScreenerMetrics;
+  outOfSample: ScreenerMetrics;
+}
+
+export interface StrategyScreenerResponse {
+  generatedAt: string;
+  timeframe: string;
+  barsRequested: number;
+  sessionFilter: string;
+  breakevenAt1R: boolean;
+  symbolsScanned: number;
+  passCount: number;
+  marginalCount: number;
+  recommendedPairs: string[];
+  leaderboard: ScreenerRow[];
+  skipped: Array<{ symbol: string; reason: string }>;
+}
+
 export const api = {
   health: () => request<{ status: string; service: string }>("/health"),
   getSession: () => request<AdminSession>("/admin/session"),
@@ -279,6 +339,44 @@ export const api = {
       body: JSON.stringify({ broker }),
     }),
   getTradingAccount: () => request<TradingAccount>("/trading/account"),
+  getTradingBotStatus: () => request<TradingBotStatus>("/trading/bot-status"),
+  updateTradingBotStatus: (payload: {
+    action?: "start" | "stop";
+    autoTradeEnabled?: boolean;
+    mode?: "swing" | "intraday";
+  }) =>
+    request<TradingBotStatus>("/trading/bot-status", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runStrategyScreener: (payload: {
+    symbols?: string[];
+    timeframe?: string;
+    limit?: number;
+    startingBalance?: number;
+    riskPct?: number;
+    atrStopMultiplier?: number;
+    rewardRiskMultiple?: number;
+    breakevenAt1R?: boolean;
+    sessionFilter?: "all" | "london_ny";
+  }) =>
+    request<StrategyScreenerResponse>("/trading/strategy-screener", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  promoteScreenerWinners: (payload: {
+    symbols: string[];
+    playbook?: string;
+    sessionFilter?: string;
+    pauseOthers?: boolean;
+  }) =>
+    request<{ success: boolean; promotedSymbols: string[]; playbook: string }>(
+      "/trading/strategy-screener/promote",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   getTradingPositions: () => request<TradingPosition[]>("/trading/positions"),
   getTradingPositionDetails: (symbol: string) =>
     request<PositionDetailsResponse>(`/trading/positions/${encodeURIComponent(symbol)}`),

@@ -54,18 +54,15 @@ export function PositionsTable({ positions, isLoading }: PositionsTableProps) {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-900/60 uppercase tracking-wider text-slate-400 border-b border-slate-800/60">
+        <div className="w-full overflow-hidden">
+          <table className="w-full table-fixed text-left text-xs">
+            <thead className="bg-slate-900/60 uppercase tracking-wider text-[10px] text-slate-400 border-b border-slate-800/60">
               <tr>
-                <th className="px-5 py-3 font-medium">Asset</th>
-                <th className="px-4 py-3 font-medium">Side</th>
-                <th className="px-4 py-3 font-medium text-right">Units</th>
-                <th className="px-4 py-3 font-medium text-right">Avg Entry</th>
-                <th className="px-4 py-3 font-medium text-right">Current Price</th>
-                <th className="px-4 py-3 font-medium text-right">Market Value</th>
-                <th className="px-4 py-3 font-medium text-right">Unrealized P&L</th>
-                <th className="px-5 py-3 font-medium text-center">Action</th>
+                <th className="w-[23%] px-3 py-2.5 font-medium">Asset</th>
+                <th className="w-[23%] px-3 py-2.5 font-medium text-right">Entry → Now</th>
+                <th className="w-[15%] px-3 py-2.5 font-medium text-right">Value</th>
+                <th className="w-[19%] px-3 py-2.5 font-medium text-right">Unrealized P&amp;L</th>
+                <th className="w-[20%] px-3 py-2.5 font-medium text-center">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/50">
@@ -89,73 +86,64 @@ export function PositionsTable({ positions, isLoading }: PositionsTableProps) {
                     onClick={() => setSelectedSymbol(pos.symbol)}
                     className="hover:bg-indigo-950/20 hover:border-l-4 hover:border-l-indigo-500 transition-all cursor-pointer group"
                   >
-                    <td className="px-5 py-3.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-100 text-sm group-hover:text-indigo-400 transition-colors">
+                    <td className="px-3 py-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-slate-100 text-xs group-hover:text-indigo-400 transition-colors">
                           {pos.symbol}
                         </span>
-                        <span className="opacity-0 group-hover:opacity-100 transition-opacity text-[10px] text-indigo-400 font-semibold bg-indigo-500/15 px-1.5 py-0.5 rounded">
-                          Track & Protect →
+                        <span
+                          className={`inline-flex items-center rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                            (pos.side || "").toLowerCase() === "buy" || (pos.side || "").toLowerCase() === "long"
+                              ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                              : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                          }`}
+                        >
+                          {(pos.side || "HOLD").toUpperCase()}
                         </span>
                       </div>
+                      <p className="mt-0.5 font-mono text-[10px] text-slate-400">
+                        {qty.toLocaleString()} units
+                      </p>
                     </td>
-                    <td className="px-4 py-3.5">
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                          (pos.side || "").toLowerCase() === "buy" || (pos.side || "").toLowerCase() === "long"
-                            ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
-                            : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
-                        }`}
-                      >
-                        {(pos.side || "HOLD").toUpperCase()}
-                      </span>
+                    <td className="px-3 py-3 font-mono text-right">
+                      <p className="text-slate-400 text-[11px]">${avgEntry.toFixed(decimals)}</p>
+                      <p className="text-slate-100 font-medium">${currentPx.toFixed(decimals)}</p>
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-right text-slate-200">
-                      {qty.toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-right text-slate-400">
-                      ${avgEntry.toFixed(decimals)}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-right text-slate-200 font-medium">
-                      ${currentPx.toFixed(decimals)}
-                    </td>
-                    <td className="px-4 py-3.5 font-mono text-right text-slate-300">
+                    <td className="px-3 py-3 font-mono text-right text-slate-300">
                       ${marketVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-right">
+                    <td className="px-3 py-3 font-mono text-right">
                       <div
-                        className={`inline-flex items-center gap-1 font-semibold ${
+                        className={`inline-flex items-center justify-end gap-0.5 font-semibold ${
                           isProfit ? "text-emerald-400" : "text-rose-400"
                         }`}
                       >
-                        {isProfit ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-                        <span>
-                          {isProfit ? "+" : ""}${pnl.toFixed(2)}
-                        </span>
-                        <span className="text-[10px] font-normal opacity-80">
-                          ({isProfit ? "+" : ""}{pnlPct.toFixed(2)}%)
-                        </span>
+                        {isProfit ? <ArrowUpRight className="h-3 w-3 shrink-0" /> : <ArrowDownRight className="h-3 w-3 shrink-0" />}
+                        <span>{isProfit ? "+" : ""}${pnl.toFixed(2)}</span>
                       </div>
+                      <p className={`text-[10px] ${isProfit ? "text-emerald-400/80" : "text-rose-400/80"}`}>
+                        ({isProfit ? "+" : ""}{pnlPct.toFixed(2)}%)
+                      </p>
                     </td>
-                    <td className="px-5 py-3.5 text-center">
-                      <div className="flex items-center justify-center gap-2">
+                    <td className="px-3 py-3 text-center">
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             setSelectedSymbol(pos.symbol);
                           }}
-                          className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs font-semibold text-indigo-300 hover:bg-indigo-500/25 transition-colors"
+                          className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[11px] font-semibold text-indigo-300 hover:bg-indigo-500/25 transition-colors"
                         >
-                          AI Protect
+                          Protect
                         </button>
                         <button
                           type="button"
                           disabled={closingSymbol === pos.symbol}
                           onClick={(e) => handleClose(e, pos.symbol)}
-                          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/25 transition-colors disabled:opacity-50"
+                          className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/25 transition-colors disabled:opacity-50"
                         >
-                          {closingSymbol === pos.symbol ? "Closing..." : "Close"}
+                          {closingSymbol === pos.symbol ? "..." : "Close"}
                         </button>
                       </div>
                     </td>
@@ -164,10 +152,10 @@ export function PositionsTable({ positions, isLoading }: PositionsTableProps) {
               })}
               {!isLoading && positions.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-5 py-8 text-center text-slate-500">
-                    <p className="text-sm">No open positions in Alpaca account.</p>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                    <p className="text-sm">No open positions in active broker account.</p>
                     <p className="text-xs mt-1 text-slate-600">
-                      Orders executed manually or by AI agents will appear here with live P&L.
+                      Orders executed manually or by AI agents will appear here with live P&amp;L.
                     </p>
                   </td>
                 </tr>

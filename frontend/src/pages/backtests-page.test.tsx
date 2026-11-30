@@ -58,6 +58,13 @@ describe("BacktestsPage", () => {
           });
         }
 
+        if (url.includes("/backtests") && (!init?.method || init.method === "GET")) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
         if (url.includes("/backtests") && init?.method === "POST") {
           return new Response(
             JSON.stringify({
@@ -299,22 +306,26 @@ describe("BacktestsPage", () => {
     fireEvent.change(agentSelect!, {
       target: { value: "agent-1" },
     });
-    fireEvent.click(await screen.findByRole("button", { name: /Run backtest/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Run Backtest/i }));
 
-    expect(await screen.findByText(/lagged buy-and-hold by 72.03 percentage points/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Lagged passive buy-and-hold by 72.03 percentage points/i)).toBeInTheDocument();
+    expect(screen.getByText(/Account Equity Curve/i)).toBeInTheDocument();
+
+    // Switch to Chart & Replay tab
+    fireEvent.click(screen.getByRole("button", { name: /Chart & Trades/i }));
     expect(screen.getByRole("button", { name: /Play Replay/i })).toBeInTheDocument();
     expect(screen.getByText(/Replay bar/i)).toBeInTheDocument();
-    expect(screen.getByText(/Walk-Forward Validation/i)).toBeInTheDocument();
-    expect(screen.getByText(/Active Signal Stack/i)).toBeInTheDocument();
-    expect(screen.getByText(/Model Intelligence/i)).toBeInTheDocument();
-    expect(screen.getByText(/The baseline model sees a 68.60% probability/i)).toBeInTheDocument();
-    expect(screen.getByText(/Tuned Configuration/i)).toBeInTheDocument();
-    expect(screen.getByText(/Top Tuning Trials/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Generate Brief/i }));
-    expect(await screen.findByText(/This strategy is weak overall because it badly underperformed buy-and-hold/i)).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole("button", { name: /Explain Current Replay Moment/i }));
     expect(await screen.findByText(/At this replay moment, the strategy had already revealed one trade/i)).toBeInTheDocument();
+
+    // Switch to Stress Tests tab
+    fireEvent.click(screen.getByRole("button", { name: /Walk-Forward & Stress Tests/i }));
+    expect(screen.getByText(/Walk-Forward Out-of-Sample Check/i)).toBeInTheDocument();
+    expect(screen.getByText(/Exploratory Baseline ML Model/i)).toBeInTheDocument();
+
+    // Switch to AI Brief tab
+    fireEvent.click(screen.getByRole("button", { name: /AI Operator Brief/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Generate Brief/i }));
+    expect(await screen.findByText(/This strategy is weak overall because it badly underperformed buy-and-hold/i)).toBeInTheDocument();
   }, 10000);
 });

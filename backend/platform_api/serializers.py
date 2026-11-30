@@ -27,7 +27,7 @@ class AgentPayloadSerializer(serializers.Serializer):
 class MarketDataQuerySerializer(serializers.Serializer):
     symbol = serializers.CharField(min_length=3)
     timeframe = serializers.ChoiceField(choices=TIMEFRAME_CHOICES)
-    limit = serializers.IntegerField(min_value=50, max_value=1000, default=500)
+    limit = serializers.IntegerField(min_value=50, max_value=5000, default=500)
     forceRefresh = serializers.BooleanField(default=False)
 
 
@@ -41,12 +41,15 @@ class BacktestSettingsSerializer(serializers.Serializer):
     atrStopMultiplier = serializers.FloatField(min_value=0.5, max_value=5.0, default=1.5)
     rewardRiskMultiple = serializers.FloatField(min_value=1.0, max_value=5.0, default=2.0)
     allowShort = serializers.BooleanField(default=True)
+    breakevenAt1R = serializers.BooleanField(default=True)
+    oppositeSignalExit = serializers.BooleanField(default=False)
+    sessionFilter = serializers.ChoiceField(choices=("all", "london_ny"), default="all")
 
 
 class BacktestRequestSerializer(serializers.Serializer):
     symbol = serializers.CharField(min_length=3)
     timeframe = serializers.ChoiceField(choices=TIMEFRAME_CHOICES)
-    limit = serializers.IntegerField(required=False, min_value=50, max_value=1000, default=500)
+    limit = serializers.IntegerField(required=False, min_value=50, max_value=5000, default=500)
     candles = serializers.ListField(required=False)
     agent = AgentPayloadSerializer()
     settings = BacktestSettingsSerializer(required=False)

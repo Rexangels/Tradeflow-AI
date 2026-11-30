@@ -186,6 +186,7 @@ class TradeLog(TimeStampedModel):
     qty = models.FloatField()
     entry_price = models.FloatField(null=True, blank=True)
     exit_price = models.FloatField(null=True, blank=True)
+    initial_stop_loss = models.FloatField(null=True, blank=True)
     stop_loss = models.FloatField(null=True, blank=True)
     take_profit = models.FloatField(null=True, blank=True)
     realized_pnl = models.FloatField(null=True, blank=True)

@@ -56,7 +56,7 @@ export type UpsertAgentInput = z.infer<typeof upsertAgentSchema>;
 export const marketDataQuerySchema = z.object({
   symbol: z.string().min(3).transform((value) => value.toUpperCase()),
   timeframe: timeframeSchema,
-  limit: z.coerce.number().int().min(50).max(1000).default(500),
+  limit: z.coerce.number().int().min(50).max(5000).default(500),
   forceRefresh: z.coerce.boolean().optional().default(false),
 });
 export type MarketDataQuery = z.infer<typeof marketDataQuerySchema>;
@@ -71,6 +71,9 @@ export const backtestSettingsSchema = z.object({
   atrStopMultiplier: z.number().min(0.5).max(5).default(1.5),
   rewardRiskMultiple: z.number().min(1).max(5).default(2),
   allowShort: z.boolean().default(true),
+  breakevenAt1R: z.boolean().optional().default(true),
+  oppositeSignalExit: z.boolean().optional().default(false),
+  sessionFilter: z.enum(["all", "london_ny"]).optional().default("all"),
 });
 export type BacktestSettings = z.infer<typeof backtestSettingsSchema>;
 
@@ -78,7 +81,7 @@ export const backtestRequestSchema = z.object({
   symbol: z.string().min(3).transform((value) => value.toUpperCase()),
   timeframe: timeframeSchema,
   candles: z.array(candleSchema).optional(),
-  limit: z.number().int().min(50).max(1000).optional(),
+  limit: z.number().int().min(50).max(5000).optional(),
   agent: upsertAgentSchema.extend({
     id: z.string().optional(),
     strategies: z.array(strategySchema).min(1),
@@ -92,6 +95,8 @@ export const backtestRequestSchema = z.object({
     atrStopMultiplier: 1.5,
     rewardRiskMultiple: 2,
     allowShort: true,
+    breakevenAt1R: true,
+    oppositeSignalExit: false,
   }),
 });
 export type BacktestRequest = z.infer<typeof backtestRequestSchema>;
@@ -135,7 +140,10 @@ export type BacktestMetrics = z.infer<typeof backtestMetricsSchema>;
 export const backtestValidationSchema = z.object({
   candlesChecked: z.number().int(),
   isSorted: z.boolean(),
+  dataSource: z.string().optional(),
+  strategyVersion: z.string().optional(),
   warnings: z.array(z.string()),
+  diagnostics: z.record(z.unknown()).optional(),
 });
 export type BacktestValidation = z.infer<typeof backtestValidationSchema>;
 

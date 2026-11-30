@@ -1,5 +1,6 @@
 import logging
 from typing import Any, Optional
+from django.db.models import Q
 from django.utils import timezone
 
 from platform_api.models import RiskRule, TradeLog
@@ -9,10 +10,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RULES = {
     "max_risk_pct": 2.0,                   # Maximum 2% risk of total equity per trade
+    "target_risk_pct": 1.0,                # Target 1% risk per trade for dynamic position sizing
     "max_positions": 5,                    # Maximum 5 concurrent open positions
     "max_usd_directional_positions": 2,    # Maximum 2 correlated same-direction USD positions
-    "daily_loss_limit_pct": 5.0,           # Stop trading if realized/unrealized loss exceeds 5% today
+    "daily_loss_limit_pct": 5.0,           # Stop trading if net realized + unrealized loss exceeds 5% today
     "min_rr_ratio": 1.5,                   # Minimum 1.5 reward-to-risk ratio
+    "max_spread_to_sl_pct": 20.0,          # Reject trade if live spread exceeds 20% of stop-loss distance
     "require_stop_loss": True,             # Mandatory stop-loss on every order
     "max_position_pct": 10.0,              # Max single-position notional allocation on unleveraged accounts
 }
@@ -42,26 +45,110 @@ class RiskManager:
         return None
 
     @staticmethod
-    def unit_risk_in_usd(symbol: str, current_price: float, stop_loss: float) -> float:
+    def _quote_to_usd_rate(quote_ccy: str) -> float:
+        """Convert 1 unit of quote_ccy to USD using live/cached FX rate with safe fallbacks."""
+        if quote_ccy in ("USD", "USDT", "USDC"):
+            return 1.0
+        fallback_usd_per_ccy = {
+            "EUR": 1.085,
+            "GBP": 1.295,
+            "AUD": 0.655,
+            "NZD": 0.592,
+            "JPY": 1.0 / 152.0,
+            "CAD": 1.0 / 1.385,
+            "CHF": 1.0 / 0.885,
+        }
+        try:
+            from .market_data import latest_price
+
+            if quote_ccy in ("EUR", "GBP", "AUD", "NZD"):
+                px = float(latest_price(f"{quote_ccy}USD", timeframe="1h"))
+                if px > 0:
+                    return px
+            else:
+                px = float(latest_price(f"USD{quote_ccy}", timeframe="1h"))
+                if px > 0:
+                    return 1.0 / px
+        except Exception:
+            pass
+        return fallback_usd_per_ccy.get(quote_ccy, 1.0)
+
+    @classmethod
+    def unit_risk_in_usd(cls, symbol: str, current_price: float, stop_loss: float) -> float:
         """
         Converts price distance |current_price - stop_loss| into USD risk per 1 base unit.
         - For XXX/USD pairs (EUR/USD, GBP/USD, BTC/USD, XAU/USD): 1 unit risk is already in USD.
         - For USD/XXX pairs (USD/JPY, USD/CAD, USD/CHF): 1 unit risk in quote currency
           is divided by current_price to convert to USD.
-        - For cross pairs ending in JPY (EUR/JPY, GBP/JPY): approximate JPY->USD using 150.0
-          or current_price if ~100-200.
+        - For cross pairs (EUR/GBP, EUR/JPY, GBP/CAD, etc.): converts quote currency to USD.
         """
         raw_dist = abs(current_price - stop_loss)
         if raw_dist <= 0 or current_price <= 0:
             return 0.0
         clean = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
-        if len(clean) >= 6 and clean[:3] == "USD" and not clean.endswith("USD"):
+        for suffix in ("M", "C"):
+            if len(clean) > 6 and clean.endswith(suffix):
+                clean = clean[:-1]
+        if clean.endswith("USD") or clean.endswith("USDT"):
+            return raw_dist
+        if len(clean) == 6 and clean[:3] == "USD":
             return raw_dist / current_price
-        if "JPY" in clean and not clean.startswith("USD"):
-            # Cross JPY pair (e.g., EURJPY, GBPJPY): convert JPY distance to approximate USD
-            usd_jpy_approx = 152.0
-            return raw_dist / usd_jpy_approx
+        if len(clean) == 6 and clean.isalpha():
+            quote_ccy = clean[3:]
+            return raw_dist * cls._quote_to_usd_rate(quote_ccy)
         return raw_dist
+
+    @classmethod
+    def calculate_position_size(
+        cls,
+        symbol: str,
+        side: str,
+        current_price: float,
+        stop_loss: Optional[float],
+        risk_pct: Optional[float] = None,
+        account_data: Optional[dict] = None,
+    ) -> float:
+        """
+        Compute dynamic risk-based position size (MT5 lots or base units) so every trade
+        risks a consistent target_risk_pct of equity instead of hardcoded 0.01 / 1000.
+        """
+        from .order_execution import OrderExecutionService
+
+        rules = cls.get_all_rules()
+        target_pct = float(risk_pct if risk_pct is not None else rules.get("target_risk_pct", 1.0))
+        max_pct = float(rules.get("max_risk_pct", 2.0))
+        effective_pct = min(target_pct, max_pct)
+
+        try:
+            acc = account_data or OrderExecutionService.get_account_overview()
+            equity = float(acc.get("equity") or acc.get("cash") or 500.0)
+            is_mt5 = acc.get("broker") == "mt5" or acc.get("active_broker") == "mt5"
+            is_cent = bool(acc.get("isCentAccount", False))
+        except Exception:
+            equity = 500.0
+            is_mt5 = False
+            is_cent = False
+
+        clean_norm = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
+        is_crypto = any(c in clean_norm for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")) or current_price > 500
+        lot_unit_multiplier = 1000.0 if is_cent else 100000.0
+
+        if stop_loss is None or current_price <= 0 or equity <= 0:
+            return 0.01 if is_mt5 else 1000.0
+
+        risk_per_unit = cls.unit_risk_in_usd(symbol, current_price, stop_loss)
+        if risk_per_unit <= 0:
+            return 0.01 if is_mt5 else 1000.0
+
+        risk_budget_usd = (effective_pct / 100.0) * equity
+        target_units = risk_budget_usd / risk_per_unit
+
+        if is_mt5 and not is_crypto:
+            lots = round(target_units / lot_unit_multiplier, 2)
+            return max(0.01, min(lots, 10.0))
+        if is_crypto:
+            return max(0.01, round(target_units, 4))
+        return max(1.0, round(target_units, 2))
 
     @classmethod
     def get_rule_value(cls, key: str, default: Any = None) -> Any:
@@ -130,13 +217,14 @@ class RiskManager:
                 "suggested_qty": 0.0,
             }
 
-        # 0B. Session Rollover Guardrail (21:00 - 23:00 UTC wide spreads)
+        # 0B. Asset-Aware Session Guardrail (Blocks FX on weekends & bank rollover)
         from .session_filter import SessionFilterService
         session_info = SessionFilterService.get_current_session_info()
-        if session_info.get("is_rollover"):
+        session_ok, session_reason = SessionFilterService.is_symbol_tradeable_in_session(symbol, session_info)
+        if not session_ok:
             return {
                 "approved": False,
-                "reason": f"Session Guardrail: Bank Rollover / Off-Hours ({session_info['current_utc_time']}). Interbank spreads widen significantly; new orders paused.",
+                "reason": session_reason,
                 "suggested_qty": 0.0,
             }
 
@@ -161,6 +249,32 @@ class RiskManager:
                     "reason": f"Risk violation: Stop-loss ({stop_loss}) must be above current price ({current_price}) for a SELL order.",
                     "suggested_qty": 0.0,
                 }
+
+        # 1B. Spread-to-Stop-Loss Microstructure Filter
+        max_spread_sl_pct = float(rules.get("max_spread_to_sl_pct", 20.0))
+        if stop_loss is not None and max_spread_sl_pct > 0:
+            sl_dist_raw = abs(current_price - stop_loss)
+            if sl_dist_raw > 0:
+                try:
+                    from .market_data import get_forex_quote
+                    quote = get_forex_quote(symbol)
+                    bid = float(quote.get("bid") or 0.0)
+                    ask = float(quote.get("ask") or 0.0)
+                    spread_price = max(0.0, ask - bid)
+                    if spread_price > 0:
+                        spread_pct_of_sl = round((spread_price / sl_dist_raw) * 100.0, 2)
+                        if spread_pct_of_sl > max_spread_sl_pct:
+                            return {
+                                "approved": False,
+                                "reason": (
+                                    f"Risk violation: Live spread ({spread_pct_of_sl}% of SL distance) exceeds "
+                                    f"max allowed ({max_spread_sl_pct}%). Execution cost too high."
+                                ),
+                                "suggested_qty": 0.0,
+                                "spread_to_sl_pct": spread_pct_of_sl,
+                            }
+                except Exception:
+                    pass
 
         # 2. Reward-to-Risk Ratio Validation
         rr_ratio = 0.0
@@ -194,6 +308,7 @@ class RiskManager:
 
         # 4. Open Positions Count & Correlated USD Exposure Check
         max_usd_dir = int(rules.get("max_usd_directional_positions", 2))
+        positions: list[dict[str, Any]] = []
         try:
             positions = OrderExecutionService.get_open_positions()
             existing_syms = {p.get("symbol", "").replace("/", "") for p in positions}
@@ -222,17 +337,26 @@ class RiskManager:
                         "suggested_qty": 0.0,
                     }
         except Exception:
-            pass
+            positions = []
 
-        # 5. Daily Loss Limit Check (Realized + Unrealized Drawdown Circuit Breaker)
+        # 5. Daily Loss Limit Check (Net Realized Closed Today + Open Unrealized Drawdown)
         today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        daily_trades = TradeLog.objects.filter(created_at__gte=today_start, realized_pnl__isnull=False)
-        daily_realized_loss = sum(t.realized_pnl for t in daily_trades if t.realized_pnl < 0)
+        daily_trades = TradeLog.objects.filter(
+            Q(closed_at__gte=today_start) | Q(closed_at__isnull=True, created_at__gte=today_start),
+            realized_pnl__isnull=False,
+        )
+        daily_realized_net = sum(float(t.realized_pnl or 0.0) for t in daily_trades)
+        open_unrealized_net = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions)
+        net_daily_pnl = daily_realized_net + open_unrealized_net
         max_daily_loss_usd = (daily_loss_limit_pct / 100.0) * equity
-        if abs(daily_realized_loss) >= max_daily_loss_usd:
+        if net_daily_pnl <= -max_daily_loss_usd:
             return {
                 "approved": False,
-                "reason": f"Risk violation: Daily loss circuit breaker triggered. Realized loss today is ${abs(daily_realized_loss):.2f} (limit: ${max_daily_loss_usd:.2f}). Trading halted for the day.",
+                "reason": (
+                    f"Risk violation: Daily loss circuit breaker triggered. Net daily PnL is "
+                    f"${net_daily_pnl:.2f} (realized: ${daily_realized_net:.2f}, unrealized: ${open_unrealized_net:.2f}, "
+                    f"limit: -${max_daily_loss_usd:.2f}). Trading halted for the day."
+                ),
                 "suggested_qty": 0.0,
             }
 

@@ -3,7 +3,6 @@ import { BookOpen, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { api, type TradeBenchmarkGroup } from "../../lib/api";
 import { queryClient } from "../../lib/query-client";
-import type { TradeLogItem } from "../../shared";
 
 const LESSONS = ["", "good-win", "good-loss", "chased", "early-m15", "news-slip", "spread-wide", "sized-big", "no-setup"];
 
@@ -87,21 +86,15 @@ export function TradeJournalTable() {
       </>}
       {!benchmarkQuery.isLoading && stats?.recordCount === 0 && <p className="mt-4 rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-sm text-slate-400">No trades have been recorded yet. Trades will appear here after they are logged and closed.</p>}
 
-      <div className="mt-4 overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-900/60 uppercase tracking-wider text-slate-400 border-b border-slate-800/60">
+      <div className="mt-4 w-full overflow-hidden rounded-xl border border-slate-800/60">
+        <table className="w-full table-fixed text-left text-xs">
+          <thead className="bg-slate-900/60 uppercase tracking-wider text-[10px] text-slate-400 border-b border-slate-800/60">
             <tr>
-              <th className="px-4 py-3 font-medium">Entry time</th>
-              <th className="px-4 py-3 font-medium">Pair</th>
-              <th className="px-4 py-3 font-medium">Side</th>
-              <th className="px-4 py-3 font-medium text-right">Units</th>
-              <th className="px-4 py-3 font-medium text-right">Entry</th>
-              <th className="px-4 py-3 font-medium text-right">Exit</th>
-              <th className="px-4 py-3 font-medium text-right">Recorded P&amp;L</th>
-              <th className="px-4 py-3 font-medium text-center">Status</th>
-              <th className="px-4 py-3 font-medium">Regime / Exit</th>
-              <th className="px-4 py-3 font-medium text-right">MFE/MAE (R)</th>
-              <th className="px-4 py-3 font-medium">Review</th>
+              <th className="w-[18%] px-3 py-2.5 font-medium">Pair &amp; Time</th>
+              <th className="w-[18%] px-3 py-2.5 font-medium text-right">Entry → Exit</th>
+              <th className="w-[17%] px-3 py-2.5 font-medium text-right">P&amp;L &amp; Status</th>
+              <th className="w-[22%] px-3 py-2.5 font-medium">Regime · Exit · R</th>
+              <th className="w-[25%] px-3 py-2.5 font-medium">Review</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/50">
@@ -113,65 +106,78 @@ export function TradeJournalTable() {
               const isLoss = (t.realized_pnl ?? 0) < 0;
 
               return (
-                <tr key={t.id} className="hover:bg-slate-900/40 transition-colors">
-                  <td className="px-4 py-3 text-slate-400 whitespace-nowrap">
-                    {new Date(t.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-                  </td>
-                  <td className="px-4 py-3 font-semibold text-slate-100">{t.symbol}</td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                        t.side.toLowerCase() === "buy"
-                          ? "bg-emerald-500/15 text-emerald-400"
-                          : "bg-rose-500/15 text-rose-400"
-                      }`}
-                    >
-                      {t.side.toUpperCase()}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 font-mono text-right text-slate-200">{t.qty.toLocaleString()}</td>
-                  <td className="px-4 py-3 font-mono text-right text-slate-300">
-                    {t.entry_price ? t.entry_price.toFixed(decimals) : "—"}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-right text-slate-300">
-                    {t.exit_price ? t.exit_price.toFixed(decimals) : "—"}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-right font-semibold">
-                    {hasPnl ? (
-                      <span className={isProfit ? "text-emerald-400" : isLoss ? "text-rose-400" : "text-slate-300"}>
-                        {isProfit ? "+" : ""}{formatMoney(t.realized_pnl ?? 0)}
-                        {t.pnl_source && t.pnl_source !== "unknown" ? <span className="ml-1 text-[9px] text-slate-500">{t.pnl_source.replaceAll("_", " ")}</span> : null}
+                <tr key={t.id} className="hover:bg-slate-900/40 transition-colors align-top">
+                  <td className="px-3 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-100">{t.symbol}</span>
+                      <span
+                        className={`inline-block rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                          t.side.toLowerCase() === "buy"
+                            ? "bg-emerald-500/15 text-emerald-400"
+                            : "bg-rose-500/15 text-rose-400"
+                        }`}
+                      >
+                        {t.side.toUpperCase()}
                       </span>
-                    ) : (
-                      <span className="text-slate-500">—</span>
-                    )}
+                    </div>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      {new Date(t.created_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                    </p>
                   </td>
-                  <td className="px-4 py-3 text-center">
-                    <span
-                      className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-medium uppercase ${
-                        t.status === "open"
-                          ? "bg-amber-500/15 text-amber-400 border border-amber-500/20"
-                          : t.status === "closed"
-                          ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/20"
-                          : "bg-slate-700/30 text-slate-400"
-                      }`}
-                    >
-                      {t.status}
-                    </span>
+                  <td className="px-3 py-2.5 font-mono text-right">
+                    <p className="text-slate-200">
+                      {t.entry_price ? t.entry_price.toFixed(decimals) : "—"}
+                      <span className="text-slate-500"> → </span>
+                      {t.exit_price ? t.exit_price.toFixed(decimals) : "—"}
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      {t.qty.toLocaleString()} units
+                    </p>
                   </td>
-                  <td className="px-4 py-3 text-slate-400 whitespace-nowrap">
-                    {[t.regime, t.exit_reason].filter(Boolean).join(" · ") || "—"}
-                    {t.session ? <span className="text-slate-500"> · {t.session}</span> : null}
+                  <td className="px-3 py-2.5 font-mono text-right">
+                    <div>
+                      {hasPnl ? (
+                        <span className={`font-semibold ${isProfit ? "text-emerald-400" : isLoss ? "text-rose-400" : "text-slate-300"}`}>
+                          {isProfit ? "+" : ""}{formatMoney(t.realized_pnl ?? 0)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center justify-end gap-1">
+                      <span
+                        className={`inline-block rounded-full px-2 py-0.5 text-[9px] font-medium uppercase ${
+                          t.status === "open"
+                            ? "bg-amber-500/15 text-amber-400 border border-amber-500/20"
+                            : t.status === "closed"
+                            ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/20"
+                            : "bg-slate-700/30 text-slate-400"
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                      {t.pnl_source && t.pnl_source !== "unknown" ? (
+                        <span className="text-[9px] text-slate-500 truncate max-w-[90px]" title={t.pnl_source}>
+                          {t.pnl_source.replaceAll("_", " ")}
+                        </span>
+                      ) : null}
+                    </div>
                   </td>
-                  <td className="px-4 py-3 font-mono text-right text-slate-300">
-                    {t.mfe_r != null || t.mae_r != null ? `${t.mfe_r ?? "—"} / ${t.mae_r ?? "—"}` : "—"}
+                  <td className="px-3 py-2.5 text-slate-400 break-words">
+                    <p className="text-[11px] text-slate-300">
+                      {[t.regime, t.exit_reason].filter(Boolean).join(" · ") || "—"}
+                    </p>
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      {t.session ? `${t.session} · ` : ""}
+                      MFE/MAE: {t.mfe_r != null || t.mae_r != null ? `${t.mfe_r ?? "—"} / ${t.mae_r ?? "—"}R` : "—"}
+                    </p>
                   </td>
-                  <td className="px-4 py-3 text-slate-400 min-w-52">
+                  <td className="px-3 py-2.5 text-slate-400">
                     {t.status === "closed" ? (
                       <div className="flex flex-col gap-1.5">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
                           <select
-                            className="rounded bg-slate-900 border border-slate-800 px-1.5 py-1 text-[11px]"
+                            className="min-w-0 flex-1 rounded bg-slate-900 border border-slate-800 px-1.5 py-1 text-[11px]"
                             defaultValue={t.lesson_tag || ""}
                             onChange={(e) => reviewMutation.mutate({ id: t.id, lesson_tag: e.target.value })}
                             title="One lesson tag"
@@ -182,7 +188,7 @@ export function TradeJournalTable() {
                           </select>
                           <button
                             type="button"
-                            className={`rounded px-1.5 py-1 text-[11px] border ${t.followed_plan ? "border-emerald-500/40 text-emerald-300" : "border-slate-800 text-slate-400"}`}
+                            className={`shrink-0 rounded px-1.5 py-1 text-[10px] border ${t.followed_plan ? "border-emerald-500/40 text-emerald-300" : "border-slate-800 text-slate-400"}`}
                             onClick={() => reviewMutation.mutate({ id: t.id, followed_plan: !(t.followed_plan ?? false) })}
                             title="Did you follow the plan?"
                           >
@@ -203,7 +209,7 @@ export function TradeJournalTable() {
                         />
                       </div>
                     ) : (
-                      <span className="text-slate-500">open — review at close</span>
+                      <span className="text-[11px] text-slate-500">open — review at close</span>
                     )}
                   </td>
                 </tr>
@@ -212,7 +218,7 @@ export function TradeJournalTable() {
 
             {!tradesQuery.isLoading && trades.length === 0 && (
               <tr>
-                <td colSpan={11} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
                   No recent orders recorded in the trade log.
                 </td>
               </tr>
