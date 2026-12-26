@@ -7,8 +7,9 @@ from platform_api.models import TradeLog
 
 class ResearchAuditGateTests(SimpleTestCase):
     def setUp(self):
+        self.holdout = dict(totalTrades=45, losses=15, profitFactor=1.4, maxDrawdownPct=8, expectancy=.2)
         self.good_walk_forward = {
-            "available": True,
+            "available": True, "verdict": "pass", "testTrades": 48, "netExpectancy": 0.1,
             "windowCount": 3,
             "averageTestReturnPct": 0.5,
             "averageTestExcessReturnPct": 0.2,
@@ -18,22 +19,22 @@ class ResearchAuditGateTests(SimpleTestCase):
 
     def test_edge_pass_requires_positive_walk_forward_results(self):
         self.assertEqual(
-            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward),
+            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward, holdout=self.holdout),
             "PASS",
         )
         bad_walk_forward = {**self.good_walk_forward, "averageTestReturnPct": -0.1}
         self.assertEqual(
-            _classify_edge(45, 1.4, 4, 8, bad_walk_forward),
+            _classify_edge(45, 1.4, 4, 8, bad_walk_forward, holdout=self.holdout),
             "KILL",
         )
 
     def test_edge_pass_requires_provenance_and_costs(self):
         self.assertEqual(
-            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward, costs_complete=False),
+            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward, holdout=self.holdout, costs_complete=False),
             "KILL",
         )
         self.assertEqual(
-            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward, provenance_ok=False),
+            _classify_edge(45, 1.4, 4, 8, self.good_walk_forward, holdout=self.holdout, provenance_ok=False),
             "KILL",
         )
 

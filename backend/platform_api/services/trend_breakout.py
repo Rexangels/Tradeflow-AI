@@ -32,10 +32,11 @@ DEFAULT_SETTINGS = {
 
 def classify_symbol(symbol: str, reference_price: float = 0.0) -> dict[str, Any]:
     norm = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
-    is_crypto = (
-        any(k in norm for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
-        or reference_price > 500
-    )
+    if norm.startswith(("XAU", "XAG")):
+        return {"is_crypto": False, "is_metal": True, "is_jpy": False, "pip_size": 1.0,
+                "decimals": 2 if norm.startswith("XAU") else 3,
+                "default_atr": reference_price * .015 or 1., "min_sl_distance": reference_price * .005 or .01}
+    is_crypto = norm.startswith(("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
     is_jpy = "JPY" in norm
     if is_crypto:
         return {
@@ -602,20 +603,20 @@ def execution_levels(norm_sym, suggested_side, m15_indicators, m15_analysis, h1_
     ask = float(quote["ask"])
     spread_price = max(0.0, ask - bid)
 
-    is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
-    is_jpy = "JPY" in norm_sym
-    decimals = 2 if (is_crypto and bid >= 10.0) else (4 if is_crypto else (3 if is_jpy else 5))
-    pip_size = 1.0 if is_crypto else (0.01 if is_jpy else 0.0001)
+    spec = classify_symbol(norm_sym, bid)
+    absolute_spread = spec["is_crypto"] or spec.get("is_metal", False)
+    is_jpy = spec["is_jpy"]
+    decimals, pip_size = spec["decimals"], spec["pip_size"]
 
     m15_atr = float(m15_indicators.get("atr") or (0.15 if is_jpy else 0.0015))
     h1_atr = float((h1_indicators or {}).get("atr") or 0.0)
 
     if mode == "swing":
-        min_sl_dist = ask * 0.008 if is_crypto else (0.25 if is_jpy else 0.0018)
+        min_sl_dist = ask * 0.008 if absolute_spread else (0.25 if is_jpy else 0.0018)
         vol_sl_dist = max(m15_atr * 2.0, h1_atr * 1.0, min_sl_dist)
         structure_lookback = 8
     else:
-        min_sl_dist = ask * 0.005 if is_crypto else (0.18 if is_jpy else 0.0014)
+        min_sl_dist = ask * 0.005 if absolute_spread else (0.18 if is_jpy else 0.0014)
         vol_sl_dist = max(m15_atr * 1.75, min_sl_dist)
         structure_lookback = 6
 
@@ -626,7 +627,7 @@ def execution_levels(norm_sym, suggested_side, m15_indicators, m15_analysis, h1_
     m15_candles = (m15_analysis or {}).get("candles_series") or []
     if m15_candles:
         recent = m15_candles[-structure_lookback:]
-        spread_cushion = max(spread_price * 1.5, 2.0 * pip_size if not is_crypto else ask * 0.001)
+        spread_cushion = max(spread_price * 1.5, 2.0 * pip_size if not absolute_spread else ask * 0.001)
         if suggested_side == "buy":
             swing_low = min(float(c["low"]) for c in recent)
             if swing_low < entry_price:

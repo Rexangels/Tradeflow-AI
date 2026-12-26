@@ -317,7 +317,7 @@ class Command(BaseCommand):
                             take_profit=mtf["take_profit"],
                             agent=agent,
                             ai_reasoning=f"scan_markets ({scan_mode}) auto-trade flip {quality}",
-                            signal_id=str(sig.id),
+                            origin="scanner", signal_id=str(sig.id),
                             **({"edge_review": mtf["entry_review"]} if edge_path else {}),
                         )
                         if exec_res.get("success"):

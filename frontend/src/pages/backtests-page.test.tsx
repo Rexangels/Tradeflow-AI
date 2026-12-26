@@ -19,6 +19,8 @@ describe("BacktestsPage", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (url.includes("/admin/csrf")) return Response.json({ csrfToken: "test-csrf" });
+        if (init?.method === "POST") expect(new Headers(init.headers).get("X-CSRFToken")).toBe("test-csrf");
         if (url.includes("/agents")) {
           return new Response(
             JSON.stringify([

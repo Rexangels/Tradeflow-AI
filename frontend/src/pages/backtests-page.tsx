@@ -8,7 +8,6 @@ import {
   Compass,
   FlaskConical,
   Play,
-  Rocket,
   ShieldAlert,
   Sparkles,
   TrendingDown,
@@ -119,7 +118,6 @@ export function BacktestsPage() {
   const [breakevenAt1R, setBreakevenAt1R] = useState(true);
   const [sessionFilter, setSessionFilter] = useState<"london_ny" | "all">("london_ny");
   const [screenerResult, setScreenerResult] = useState<StrategyScreenerResponse | null>(null);
-  const [promoteFeedback, setPromoteFeedback] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<BacktestTab>("overview");
   const [playbackIndex, setPlaybackIndex] = useState(0);
@@ -229,23 +227,6 @@ export function BacktestsPage() {
       }),
     onSuccess: (data) => {
       setScreenerResult(data);
-      setPromoteFeedback(null);
-    },
-  });
-
-  const promoteMutation = useMutation({
-    mutationFn: (payload: { symbols: string[]; playbook?: string }) =>
-      api.promoteScreenerWinners({
-        symbols: payload.symbols,
-        playbook: payload.playbook,
-        sessionFilter,
-        pauseOthers: true,
-      }),
-    onSuccess: (data) => {
-      setPromoteFeedback(
-        `Promoted ${data.promotedSymbols.join(", ")} to your active Auto-Bot watchlist (failing pairs paused).`,
-      );
-      void queryClient.invalidateQueries({ queryKey: ["forex-pairs"] });
     },
   });
 
@@ -545,35 +526,11 @@ export function BacktestsPage() {
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                Ranked strictly on the <strong>locked final 40% unseen out-of-sample slice</strong> (prevents overfitting). Only pairs profitable in BOTH full history and unseen OOS earn a PASS.
+                Ranked on the first 60% of history. Only the strongest eligible playbook per pair sees the final 40%. Screening does not authorize trading.
               </p>
             </div>
 
-            {screenerResult.recommendedPairs.length > 0 && (
-              <button
-                type="button"
-                disabled={promoteMutation.isPending}
-                onClick={() =>
-                  promoteMutation.mutate({
-                    symbols: screenerResult.recommendedPairs,
-                    playbook: screenerResult.leaderboard[0]?.playbookId,
-                  })
-                }
-                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 shadow hover:from-emerald-300 hover:to-cyan-300 disabled:opacity-50"
-              >
-                <Rocket className="h-3.5 w-3.5" />
-                {promoteMutation.isPending
-                  ? "Promoting..."
-                  : `Promote ${screenerResult.recommendedPairs.length} PASS Pair(s) to Auto-Bot`}
-              </button>
-            )}
           </div>
-
-          {promoteFeedback && (
-            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
-              {promoteFeedback}
-            </div>
-          )}
 
           <div className="w-full overflow-hidden rounded-xl border border-slate-800/70">
             <table className="w-full table-fixed text-left text-xs">
@@ -582,7 +539,7 @@ export function BacktestsPage() {
                   <th className="w-[26%] px-3 py-2.5 font-medium">Pair &amp; Playbook</th>
                   <th className="w-[14%] px-3 py-2.5 font-medium text-center">Verdict</th>
                   <th className="w-[22%] px-3 py-2.5 font-medium text-right">Unseen OOS (40%)</th>
-                  <th className="w-[22%] px-3 py-2.5 font-medium text-right">Full Window</th>
+                  <th className="w-[22%] px-3 py-2.5 font-medium text-right">Discovery (60%)</th>
                   <th className="w-[16%] px-3 py-2.5 font-medium text-center">Action</th>
                 </tr>
               </thead>
@@ -610,6 +567,7 @@ export function BacktestsPage() {
                       </span>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono">
+                      {row.outOfSample ? <>
                       <p
                         className={`font-bold ${
                           row.outOfSample.netProfit > 0
@@ -624,6 +582,7 @@ export function BacktestsPage() {
                       <p className="text-[10px] text-slate-500">
                         {row.outOfSample.totalTrades} trades · {row.outOfSample.winRatePct.toFixed(0)}% WR
                       </p>
+                      </> : "Not evaluated"}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono">
                       <p
@@ -658,7 +617,7 @@ export function BacktestsPage() {
 
           {screenerResult.passCount === 0 && (
             <p className="text-xs text-amber-300">
-              No pair passed strict out-of-sample gates on {screenerResult.timeframe} ({screenerResult.barsRequested} bars). Try switching timeframe to <strong>1h</strong>, toggling <strong>+1R Breakeven OFF</strong>, or increasing History Bars to <strong>3,000</strong>.
+              No candidate passed both samples. Keep this holdout reserved and use fresh data for future validation.
             </p>
           )}
         </section>
@@ -672,7 +631,7 @@ export function BacktestsPage() {
             Ready to test {symbol} ({timeframe})
           </h3>
           <p className="mx-auto mt-1.5 max-w-xl text-xs leading-relaxed text-slate-400">
-            Set your real starting balance (e.g. <strong>$500</strong>), pick <strong>1,500 bars</strong> for enough sample trades, and click <strong>Run Backtest</strong>. You will get a plain-English <strong>PASS / MARGINAL / FAIL</strong> verdict, an Equity Curve, and a breakdown of which setup triggers actually made money.
+            Set your real starting balance (e.g. <strong>$500</strong>), pick <strong>1,500 bars</strong> for enough sample trades, and click <strong>Run Backtest</strong>. You will get a plain-English <strong>historical performance</strong> verdict, an Equity Curve, and a breakdown of which setup triggers actually made money.
           </p>
         </section>
       )}
@@ -1459,11 +1418,11 @@ function evaluateBacktestVerdict(metrics: BacktestMetrics, symbol: string) {
       detail: "Increase History Bars to 1,500–3,000 or test a more directional pair (e.g. USD/JPY, NZD/USD, XAU/USD).",
     };
   }
-  if (metrics.totalProfit > 0 && metrics.profitFactor >= 1.25 && metrics.totalTrades >= 15 && metrics.maxDrawdownPct <= 15) {
+  if (metrics.totalProfit > 0 && metrics.profitFactor >= 1.25 && metrics.totalTrades >= 40 && metrics.maxDrawdownPct <= 15) {
     return {
       level: "pass" as const,
-      badge: "PASS · READY FOR DEMO / CENT",
-      headline: `Positive edge verified on ${symbol} (PF ${metrics.profitFactor.toFixed(2)} across ${metrics.totalTrades} trades).`,
+      badge: "RESEARCH ONLY",
+      headline: `Positive historical result on ${symbol} (PF ${metrics.profitFactor.toFixed(2)} across ${metrics.totalTrades} trades).`,
       detail: `Each trade averaged ${formatMoney(metrics.expectancy)} after spread/fees with controlled ${metrics.maxDrawdownPct.toFixed(1)}% max drawdown.`,
     };
   }
@@ -1472,7 +1431,7 @@ function evaluateBacktestVerdict(metrics: BacktestMetrics, symbol: string) {
       level: "marginal" as const,
       badge: "EARLY / MARGINAL",
       headline:
-        metrics.totalTrades < 15
+        metrics.totalTrades < 40
           ? `Profitable so far, but only ${metrics.totalTrades} closed trades — too small a sample.`
           : `Slightly profitable (PF ${metrics.profitFactor.toFixed(2)}), but edge is thin.`,
       detail: "Test 3,000 bars and compare +1R Breakeven ON vs OFF before trusting this pair with real money.",
@@ -1495,7 +1454,7 @@ function buildPlainTakeaways(
   const lines: string[] = [];
   const isFx = isForexSymbol(symbol);
 
-  if (metrics.totalTrades < 15) {
+  if (metrics.totalTrades < 40) {
     lines.push(
       `Sample size warning: only ${metrics.totalTrades} closed trades fired. Increase History Bars to 1,500–3,000 before drawing firm conclusions.`,
     );

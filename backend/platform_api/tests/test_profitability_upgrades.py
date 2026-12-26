@@ -45,7 +45,8 @@ class CapitalSafetyExecutionTests(TestCase):
             holding_behavior="swing", strategies=[],
         )
 
-    def test_alpaca_refuses_naked_fallback_when_bracket_rejected(self):
+    @patch("platform_api.services.market_data.get_forex_quote", return_value={"ask": 100.0})
+    def test_alpaca_refuses_naked_fallback_when_bracket_rejected(self, _quote):
         mock_client = MagicMock()
         mock_client.mode = "paper"
         mock_client.place_order.side_effect = AlpacaAPIError("bracket not supported")
@@ -267,12 +268,12 @@ class RiskAndMicrostructureTests(TestCase):
 
     def test_dynamic_position_sizing_scales_with_equity_and_stop_distance(self):
         # $10,000 equity, 1% target risk = $100 budget. 20-pip SL on EUR/USD (0.0020/unit) -> 50,000 units = 0.50 standard lots
-        lots = RiskManager.calculate_position_size(
+        units = RiskManager.calculate_position_size(
             symbol="EUR/USD", side="buy", current_price=1.1000, stop_loss=1.0980,
             risk_pct=1.0,
             account_data={"broker": "mt5", "equity": 10000.0, "isCentAccount": False},
         )
-        self.assertAlmostEqual(lots, 0.50, places=2)
+        self.assertAlmostEqual(units, 50000, places=2)
 
     def test_weekend_session_blocks_forex_but_allows_crypto(self):
         weekend_info = {"is_weekend": True, "is_rollover": False, "favorable_for_trading": True, "current_utc_time": "12:00:00 UTC"}

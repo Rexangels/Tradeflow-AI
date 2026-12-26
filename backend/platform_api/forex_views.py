@@ -307,6 +307,8 @@ class TradingOrdersView(APIView):
         symbol = data.get("symbol")
         side = data.get("side")
         qty = data.get("qty")
+        if "bypass_risk" in data or not request.headers.get("Idempotency-Key"):
+            raise ValidationError({"detail": "Supply an Idempotency-Key and omit bypass_risk."})
 
         if not symbol or not side or not qty:
             raise ValidationError({"detail": "symbol, side, and qty are required fields."})
@@ -326,7 +328,9 @@ class TradingOrdersView(APIView):
             take_profit=float(data["take_profit"]) if data.get("take_profit") else None,
             agent=agent,
             ai_reasoning=data.get("ai_reasoning", "Manual platform execution"),
-            bypass_risk=bool(data.get("bypass_risk", False)),
+            origin="manual",
+            quantity_unit=data.get("quantity_unit", "units"),
+            intent_key=request.headers.get("Idempotency-Key"),
         )
 
         if not res.get("success"):
@@ -617,37 +621,7 @@ class StrategyScreenerView(APIView):
 
 
 class StrategyScreenerPromoteView(APIView):
-    """
-    Promote PASS pairs from the Edge Screener directly into the Auto-Bot watchlist.
-    POST /trading/strategy-screener/promote
-    """
     permission_classes = [IsTradeflowAdmin]
 
     def post(self, request):
-        from .models import AppSetting
-
-        data = request.data or {}
-        raw_symbols = data.get("symbols") or []
-        if not isinstance(raw_symbols, list) or not raw_symbols:
-            raise ValidationError({"symbols": "At least one passing symbol is required to promote."})
-
-        promoted = [format_display_symbol(str(s)) for s in raw_symbols if str(s).strip()]
-        pause_others = bool(data.get("pauseOthers", True))
-
-        if pause_others:
-            ForexPairConfig.objects.exclude(symbol__in=promoted).update(is_watched=False)
-
-        for sym in promoted:
-            pair, _ = ForexPairConfig.objects.get_or_create(symbol=sym)
-            pair.is_watched = True
-            pair.save(update_fields=["is_watched", "updated_at"])
-
-        profile = {
-            "promotedSymbols": promoted,
-            "playbook": str(data.get("playbook") or "trend_pullback"),
-            "sessionFilter": str(data.get("sessionFilter") or "london_ny"),
-            "promotedAt": timezone.now().isoformat(),
-        }
-        AppSetting.objects.update_or_create(key="active_strategy_profile", defaults={"value": profile})
-        return Response({"success": True, **profile})
-
+        return Response({"detail": "Screening is research only. Independent approval required."}, status=403)

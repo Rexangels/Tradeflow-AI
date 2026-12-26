@@ -21,3 +21,7 @@ backend/db.sqlite3-wal
 /.tmp/*-4h*.json
 /.tmp/entry-*
 /.tmp/*-events.json
+# Local offline audit fixtures, copies of historical code and ledger outputs
+/.tmp/p0-baseline/
+/.tmp/677bb3f_*.py
+/.tmp/replay*.jsonl

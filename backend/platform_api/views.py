@@ -1,3 +1,5 @@
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_protect
 from django.contrib.auth import authenticate, login, logout
 from django.db import transaction
 from django.db.models import Count
@@ -38,6 +40,7 @@ class HealthView(APIView):
         return Response({"status": "ok", "service": "tradeflow-django-api"})
 
 
+@method_decorator(csrf_protect, name="dispatch")
 class AdminSessionView(APIView):
     permission_classes = [AllowAny]
 

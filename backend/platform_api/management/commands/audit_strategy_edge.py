@@ -10,8 +10,10 @@ from django.core.management.base import BaseCommand
 
 from platform_api.defaults import DEFAULT_AGENT
 from platform_api.models import Agent, BacktestRun, BacktestTrade, MarketDataSnapshot
-from platform_api.services.backtests import run_backtest
-from platform_api.services.market_data import get_candles
+from platform_api.services.backtests import run_backtest, _simulate_trend_breakout, validate_candles
+from platform_api.services.approval import fingerprint
+from platform_api.services.strategy_screener import qualified
+from platform_api.services.market_data import get_candles, candle_data_source
 from platform_api.services.market_data_snapshots import create_market_data_snapshot
 
 
@@ -22,11 +24,17 @@ def _classify_edge(
     max_dd_pct: float,
     walk_forward: dict[str, Any],
     *,
+    holdout: dict | None = None,
     provenance_ok: bool = True,
     costs_complete: bool = True,
 ) -> str:
+    if not holdout or not qualified(holdout):
+        return "KILL"
     wf_ok = (
         walk_forward.get("available")
+        and walk_forward.get("verdict") == "pass"
+        and walk_forward.get("testTrades", 0) >= 40
+        and walk_forward.get("netExpectancy", 0) > 0
         and int(walk_forward.get("windowCount") or 0) >= 3
         and float(walk_forward.get("averageTestReturnPct") or 0) > 0
         and float(walk_forward.get("averageTestExcessReturnPct") or 0) > 0
@@ -49,6 +57,8 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser):
+        parser.add_argument("--frozen-breakeven", choices=("on", "off"),
+                            help="Preselect one variant before evaluating the final 20 percent.")
         parser.add_argument(
             "--symbols",
             default="XAU/USD,USD/JPY,EUR/USD,GBP/USD,BTC/USD,ETH/USD",
@@ -138,7 +148,7 @@ class Command(BaseCommand):
                     errors.append(f"{sym} {tf}: candle fetch failed ({exc})")
                     continue
 
-                source = str(candles[0].get("source", "unknown")) if candles else "unknown"
+                source = candle_data_source(candles)
                 used_cached_snapshot = False
                 if source in {"unknown", "mixed", "synthetic_demo"}:
                     normalized = sym.replace("/", "").replace("_", "").replace("-", "").upper()
@@ -177,7 +187,9 @@ class Command(BaseCommand):
                     errors.append(f"{sym} {tf}: snapshot save failed ({exc})")
                     continue
 
-                for be_flag in (True, False):
+                frozen = options.get("frozen_breakeven")
+                split = int(len(candles) * .8)
+                for be_flag in ([frozen == "on"] if frozen else [True, False]):
                     try:
                         res = run_backtest(
                             {
@@ -193,8 +205,16 @@ class Command(BaseCommand):
                                     "feeRate": fee_rate,
                                 },
                             },
-                            candles,
+                            candles[:split],
                         )
+                        config_hash = fingerprint([sym, tf, res["validation"]["strategyVersion"],
+                                                   res["settings"], candles[split]["time"]])
+                        holdout = None
+                        if frozen:
+                            locked = _simulate_trend_breakout(sym, tf, agent,
+                                {**res["settings"], "_scoreFrom": split}, validate_candles(candles))
+                            metrics = locked["metrics"]
+                            holdout = {**metrics, "losses": sum(t.get("profit", 0) < 0 for t in locked["trades"])}
                     except Exception as exc:
                         errors.append(f"{sym} {tf} BE={be_flag}: {exc}")
                         continue
@@ -207,19 +227,22 @@ class Command(BaseCommand):
                     ret_pct = float(m.get("totalReturnPct") or 0.0)
                     max_dd = float(m.get("maxDrawdownPct") or 0.0)
                     wf_verdict = str(wf.get("verdict") or "n/a")
-                    provenance_ok = source not in {"unknown", "mixed", "synthetic"}
+                    provenance_ok = source in {"mt5", "alpaca", "yfinance", "provider"}
                     verdict = _classify_edge(
                         trades, pf, ret_pct, max_dd, wf,
-                        provenance_ok=provenance_ok,
+                        holdout=holdout, provenance_ok=provenance_ok,
                         costs_complete=costs_complete,
                     )
 
+                    discovery = create_market_data_snapshot(owner, sym, tf, candles[:split],
+                        metadata={"retrievedBy": "audit_strategy_edge", "partition": "discovery"})
                     run_settings = dict(res.get("settings") or {})
                     run_settings.update({
                         "strategyVersion": (res.get("validation") or {}).get("strategyVersion"),
                         "breakevenAt1R": be_flag,
                         "requestedBars": bars,
-                        "costsComplete": costs_complete,
+                        "costsComplete": costs_complete, "discoveryEnd": candles[split-1]["time"],
+                        "configHash": config_hash, "holdout": holdout,
                     })
                     run = BacktestRun.objects.create(
                         owner=owner,
@@ -229,9 +252,10 @@ class Command(BaseCommand):
                         settings=run_settings,
                         metrics=m,
                         validation={**(res.get("validation") or {}), "walkForward": wf,
-                                    "auditVerdict": verdict, "snapshotSha256": snapshot.content_sha256},
+                                    "auditVerdict": verdict, "snapshotSha256": discovery.content_sha256,
+                                    "fullSnapshotSha256": snapshot.content_sha256},
                         equity_curve=res.get("equityCurve") or [],
-                        snapshot=snapshot,
+                        snapshot=discovery,
                     )
                     BacktestTrade.objects.bulk_create([
                         BacktestTrade(
@@ -250,7 +274,7 @@ class Command(BaseCommand):
                     rows.append({
                         "symbol": sym,
                         "timeframe": tf,
-                        "bars": len(candles),
+                        "bars": split, "holdout": holdout, "configHash": config_hash,
                         "breakeven": "ON" if be_flag else "OFF",
                         "trades": trades,
                         "win_rate": win_rate,
@@ -265,7 +289,7 @@ class Command(BaseCommand):
                         "wf_windows": int(wf.get("windowCount") or 0),
                         "source": source,
                         "data_first": str(candles[0].get("time", ""))[:10],
-                        "data_last": str(candles[-1].get("time", ""))[:10],
+                        "data_last": str(candles[split-1].get("time", ""))[:10],
                         "cached": used_cached_snapshot,
                         "costs_complete": costs_complete,
                         "spread_assumption": options["spread_pips"] if is_fx else "engine default",
@@ -275,8 +299,7 @@ class Command(BaseCommand):
                         "verdict": verdict,
                     })
 
-        order = {"PASS": 0, "MARGINAL": 1, "KILL": 2}
-        rows.sort(key=lambda r: (order.get(r["verdict"], 9), -r["pf"], -r["ret_pct"]))
+        rows.sort(key=lambda r: (-r["pf"], -r["ret_pct"]))
 
         header = (
             f"{'Verdict':<9} {'Symbol':<9} {'TF':<4} {'Bars':>5} {'+1R BE':<6} "
@@ -309,6 +332,7 @@ class Command(BaseCommand):
             "",
             f"- **Generated:** {now_str}",
             f"- **Requested Bars:** {bars} | **Sim Balance:** ${balance:,.2f} | **Risk/Trade:** 1.0%",
+            "- Only a preselected --frozen-breakeven variant can pass. The final 20% must have at least 40 trades, positive net expectancy, observed losses, PF >= 1.25 and drawdown <= 15%. Rankings use discovery data only.",
             "- **PASS Criteria:** ≥40 trades, PF ≥1.25, return >0%, max DD ≤15%, ≥3 walk-forward windows, positive average test return and excess return, ≥50% profitable windows, ≥60% benchmark-beating windows, known source, and explicit FX spread assumption.",
             "- **Cost/provenance note:** FX runs cannot qualify for PASS/MARGINAL unless both `--spread-pips` and `--fee-rate` are supplied. A supplied fee is the engine's per-side notional rate. These historical simulations are not evidence of future profitability.",
             "",
@@ -322,6 +346,14 @@ class Command(BaseCommand):
                 f"{r['max_dd']:.2f}% | {r['wf_verdict']} |"
             )
         if rows:
+            md_lines.extend(["", "## Frozen validation", "",
+                "| Pair | TF | Breakeven | Configuration | Holdout trades | Net expectancy |",
+                "| --- | --- | --- | --- | ---: | ---: |"])
+            for row in rows:
+                test = row["holdout"] or {}
+                md_lines.append(f"| {row['symbol']} | {row['timeframe']} | {row['breakeven']} | "
+                                f"`{row['configHash']}` | {test.get('totalTrades', 'unseen')} | "
+                                f"{test.get('expectancy', 'unseen')} |")
             md_lines.extend([
                 "", "## Out-of-sample and provenance details", "",
                 "| Symbol | TF | BE | Data dates | Saved snapshot fallback | WF windows | Avg test return% | Avg excess% | Profitable windows% | Beat benchmark% | Source | Cost assumptions | Snapshot | Run |",

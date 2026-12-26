@@ -1,3 +1,4 @@
+import math
 from datetime import timedelta
 import logging
 from typing import Any, Optional
@@ -235,7 +236,7 @@ class RiskManager:
         account_data: Optional[dict] = None,
     ) -> float:
         """
-        Compute dynamic risk-based position size (MT5 lots or base units) so every trade
+        Compute dynamic risk-based position size (base units for every broker) so every trade
         risks a consistent target_risk_pct of equity instead of hardcoded 0.01 / 1000.
         """
         from .order_execution import OrderExecutionService
@@ -247,40 +248,26 @@ class RiskManager:
 
         try:
             acc = account_data or OrderExecutionService.get_account_overview()
-            equity = float(acc.get("equity") or acc.get("cash") or 500.0)
-            is_mt5 = acc.get("broker") == "mt5" or acc.get("active_broker") == "mt5"
-            is_cent = bool(acc.get("isCentAccount", False))
+            equity = float(acc.get("equity") or 0)
             is_live_mode = str(acc.get("mode") or "").lower() == "live"
         except Exception:
-            equity = 500.0
-            is_mt5 = False
-            is_cent = False
-            is_live_mode = False
+            return 0.0
 
         if is_live_mode and risk_pct is None and not bool(rules.get("bypass_graduation_gate", False)):
             if not cls.is_live_strategy_graduated():
                 effective_pct = min(effective_pct, 0.5)
 
-        clean_norm = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
-        is_crypto = any(c in clean_norm for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")) or current_price > 500
-        lot_unit_multiplier = 1000.0 if is_cent else 100000.0
-
         if stop_loss is None or current_price <= 0 or equity <= 0:
-            return 0.01 if is_mt5 else 1000.0
+            return 0.0
 
         risk_per_unit = cls.unit_risk_in_usd(symbol, current_price, stop_loss)
         if risk_per_unit <= 0:
-            return 0.01 if is_mt5 else 1000.0
+            return 0.0
 
         risk_budget_usd = (effective_pct / 100.0) * equity
         target_units = risk_budget_usd / risk_per_unit
 
-        if is_mt5 and not is_crypto:
-            lots = round(target_units / lot_unit_multiplier, 2)
-            return max(0.01, min(lots, 10.0))
-        if is_crypto:
-            return max(0.01, round(target_units, 4))
-        return max(1.0, round(target_units, 2))
+        return target_units
 
     @classmethod
     def get_rule_value(cls, key: str, default: Any = None) -> Any:
@@ -370,7 +357,7 @@ class RiskManager:
 
         # 0A. Economic News Shield (Blocks trades 30m before / 15m after Red-Folder releases)
         from .economic_calendar import EconomicCalendarService
-        is_news_blocked, news_reason, news_event = EconomicCalendarService.is_news_blocked(symbol)
+        is_news_blocked, news_reason, news_event = EconomicCalendarService.is_news_blocked(symbol, fail_closed_on_unverified=True)
         if is_news_blocked:
             return {
                 "approved": False,
@@ -416,7 +403,6 @@ class RiskManager:
                 clean_check = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
                 is_crypto_or_metal = (
                     any(c in clean_check for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
-                    or current_price > 500
                 )
                 max_sl_dist_pct = float(
                     rules.get("max_sl_distance_pct_crypto", 8.0)
@@ -495,8 +481,9 @@ class RiskManager:
                 return {"approved": False, "reason": "Risk violation: valid positive broker equity is unavailable.", "suggested_qty": 0.0}
             equity = float(equity_value)
             leverage = float(acc.get("leverage") or 1.0)
-            is_mt5 = acc.get("broker") == "mt5" or acc.get("active_broker") == "mt5"
-            is_cent = bool(acc.get("isCentAccount", False))
+            if (not math.isfinite(equity) or not math.isfinite(leverage)
+                    or acc.get("currency", "USD") not in ("USD", "USC")):
+                return {"approved": False, "reason": "Unsupported or invalid account", "suggested_qty": 0.0}
             if str(acc.get("mode") or "").lower() == "live" and not bool(rules.get("bypass_graduation_gate", False)):
                 if not cls.is_live_strategy_graduated():
                     max_risk_pct = min(max_risk_pct, 1.0)
@@ -611,29 +598,13 @@ class RiskManager:
         risk_amount_usd = 0.0
         risk_pct = 0.0
 
-        clean_norm = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
-        is_crypto = any(c in clean_norm for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")) or current_price > 500
-        # Detect whether caller passed MT5 FX lots (e.g. 0.01 lot) vs base units (e.g. 1000 units)
-        qty_is_lots = is_mt5 and not is_crypto and 0 < qty <= 10.0
-        lot_unit_multiplier = 1000.0 if is_cent else 100000.0
-        effective_units = (qty * lot_unit_multiplier) if qty_is_lots else qty
+        effective_units = qty
 
         if stop_loss is not None:
             risk_per_unit = cls.unit_risk_in_usd(symbol, current_price, stop_loss)
             if risk_per_unit > 0:
                 max_units = max_risk_usd / risk_per_unit
-                if qty_is_lots:
-                    # Round DOWN to the broker's 0.01-lot step. Never force a
-                    # minimum lot that would exceed the calculated risk budget.
-                    import math
-                    max_lots = math.floor((max_units / lot_unit_multiplier) * 100.0) / 100.0
-                    if max_lots < 0.01:
-                        return {"approved": False, "reason": "Risk violation: calculated risk budget is below the broker's 0.01-lot minimum; trade rejected.", "suggested_qty": 0.0, "risk_amount_usd": 0.0, "risk_pct": 0.0}
-                    suggested_qty = min(qty, max_lots)
-                    effective_units = suggested_qty * lot_unit_multiplier
-                else:
-                    suggested_qty = min(qty, max_units)
-                    effective_units = suggested_qty
+                suggested_qty = effective_units = min(qty, max_units)
 
                 risk_amount_usd = round(effective_units * risk_per_unit, 2)
                 risk_pct = round((risk_amount_usd / equity) * 100.0, 2)
@@ -653,13 +624,7 @@ class RiskManager:
             max_notional = (max_position_pct / 100.0) * equity * max(1.0, leverage)
             if notional > max_notional and current_price > 0:
                 capped_units = max_notional / current_price
-                if qty_is_lots:
-                    import math
-                    suggested_qty = math.floor((capped_units / lot_unit_multiplier) * 100.0) / 100.0
-                    if suggested_qty < 0.01:
-                        return {"approved": False, "reason": "Risk violation: broker minimum lot exceeds the permitted position allocation.", "suggested_qty": 0.0}
-                else:
-                    suggested_qty = min(suggested_qty, capped_units)
+                suggested_qty = min(suggested_qty, capped_units)
 
         return {
             "approved": True,
@@ -667,5 +632,6 @@ class RiskManager:
             "suggested_qty": suggested_qty,
             "risk_amount_usd": risk_amount_usd,
             "risk_pct": risk_pct,
+            "max_risk_pct": max_risk_pct,
             "rr_ratio": rr_ratio,
         }

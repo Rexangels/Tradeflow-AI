@@ -10,6 +10,9 @@ from platform_api.models import Agent, TradeLog
 from .alpaca_client import AlpacaAPIError, get_alpaca_client
 from .market_data import SYNTHETIC_SOURCE, candle_data_source, format_display_symbol, get_candles, latest_price, normalize_symbol
 from .risk_manager import RiskManager
+from .approval import approved, fingerprint
+from .lifecycle import positive, transition, reconcile_entry, reconcile_exit
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +135,9 @@ class OrderExecutionService:
         take_profit: Optional[float] = None,
         agent: Optional[Agent] = None,
         ai_reasoning: str = "",
-        bypass_risk: bool = False,
+        origin: str = "manual",
+        quantity_unit: str = "units",
+        intent_key: Optional[str] = None,
         signal_id: Optional[str] = None,
         edge_review: Optional[dict] = None,
         execution_audit: Optional[dict[str, Any]] = None,
@@ -140,14 +145,48 @@ class OrderExecutionService:
         """
         Executes a real order after validating through RiskManager.
         AI/auto paths must pass signal_id so TradeLog links to AISignal.
-        bypass_risk is manual-desk only and is loudly logged.
         """
+        from platform_api.models import AISignal, AppSetting
+        from .entry_edge import TRIAL
+        from .trend_breakout import STRATEGY_VERSION
         norm_sym = normalize_symbol(symbol)
         disp_sym = format_display_symbol(symbol)
-        requested_qty = float(qty)
-        if edge_review is not None and cls.get_active_broker() != "mt5":
+        broker = cls.get_active_broker()
+        if (normalize_symbol(disp_sym) != norm_sym or origin not in ("manual", "chat", "scanner", "agent") or side not in ("buy", "sell")
+                or not positive(qty) or not positive(stop_loss) or not positive(take_profit)
+                or quantity_unit not in ("units", "lots") or order_type not in ("market", "limit")
+                or (order_type == "limit" and (not positive(limit_price) or broker == "mt5"))
+                or (order_type == "market" and limit_price is not None)):
+            return {"success": False, "error": "Invalid order, units or missing protection"}
+        requested_qty = qty = float(qty)
+        strategy_version = f"manual/{origin}"
+        if origin in ("scanner", "agent") or signal_id or edge_review is not None:
+            signal = AISignal.objects.filter(pk=signal_id, agent=agent, acted_on=False).first() if signal_id else None
+            if (not signal or normalize_symbol(signal.symbol) != norm_sym
+                    or signal.direction != ("long" if side == "buy" else "short")):
+                return {"success": False, "error": "Missing matching research signal"}
+            strategy_version = TRIAL if edge_review is not None else f"trend-breakout-v1/{STRATEGY_VERSION}"
+            params = {"strategies": agent.strategies, "risk": agent.risk_tolerance,
+                      "holding": agent.holding_behavior, "origin": origin, "broker": broker,
+                      "mode": signal.indicators.get("mode", "swing"),
+                      "profile": AppSetting.objects.filter(key="active_strategy_profile").values_list("value", flat=True).first()}
+            if not approved(strategy_version, norm_sym, signal.timeframe, params):
+                return {"success": False, "error": "No independent approval for this strategy configuration"}
+            intent_key = str(signal_id)
+        if edge_review is not None and broker != "mt5":
             return {"success": False, "error": "Trial requires MT5."}
-        strategy_version = "trend-breakout-v1/1.0.0" if signal_id else "manual/direct"
+        if broker == "mt5":
+            from .mt5_client import get_mt5_client, normalise_mt5_volume
+            mt5_client = get_mt5_client()
+            try:
+                info = mt5_client.instrument(disp_sym)
+                contract = float(info.trade_contract_size)
+                if quantity_unit == "lots":
+                    qty *= contract
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
+        elif quantity_unit != "units":
+            return {"success": False, "error": "This broker requires base units"}
 
         # A demo price must never be allowed to route an order. This applies to
         # manual, AI-assisted, and autonomous paths alike.
@@ -155,7 +194,7 @@ class OrderExecutionService:
             market_candles = get_candles(norm_sym, timeframe="1m", limit=2)
         except ValueError as exc:
             return {"success": False, "error": f"Order rejected: {exc}"}
-        if candle_data_source(market_candles) == SYNTHETIC_SOURCE:
+        if candle_data_source(market_candles) in {SYNTHETIC_SOURCE, "unknown", "mixed"}:
             return {
                 "success": False,
                 "error": "Order rejected: current market data is synthetic demo data, not a broker/provider quote.",
@@ -172,63 +211,42 @@ class OrderExecutionService:
                     curr_price = float(live_px)
             except Exception:
                 curr_price = None
-        if curr_price is None:
-            curr_price = float(market_candles[-1]["close"])
+        if not positive(curr_price):
+            return {"success": False, "error": "No valid quote for independent risk review"}
 
         # 1b. Journal snapshot (best-effort, never blocks the order).
         journal = cls._journal_snapshot(disp_sym)
 
         # 1. Risk Evaluation (AI is narrator/watchdog: it can never bypass this).
-        if bypass_risk:
-            logger.warning("Order bypass_risk=True (manual desk only): %s %s qty=%s", symbol, side, qty)
-        if not bypass_risk:
-            assessment = RiskManager.assess_order(
-                symbol=disp_sym,
-                side=side,
-                qty=qty,
-                current_price=curr_price,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-            )
-            if not assessment["approved"]:
-                logger.warning(f"Order rejected by RiskManager: {assessment['reason']}")
-                return {
-                    "success": False,
-                    "error": assessment["reason"],
-                    "risk_assessment": assessment,
-                }
-            # Adjust qty if suggested by risk manager
-            if assessment.get("suggested_qty") and assessment["suggested_qty"] > 0:
-                qty = assessment["suggested_qty"]
-        else:
-            assessment = {"approved": True, "reason": "Bypassed risk checks"}
-
-        # 2. Submit to Active Broker
-        if cls.get_active_broker() == "mt5":
-            from .mt5_client import get_mt5_client
-            mt5_client = get_mt5_client()
+        assessment = RiskManager.assess_order(
+            symbol=disp_sym,
+            side=side,
+            qty=qty,
+            current_price=curr_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+        )
+        if not assessment["approved"]:
+            logger.warning(f"Order rejected by RiskManager: {assessment['reason']}")
+            return {
+                "success": False,
+                "error": assessment["reason"],
+                "risk_assessment": assessment,
+            }
+        allowed = positive(assessment.get("suggested_qty"))
+        if not allowed or allowed > qty or broker != cls.get_active_broker():
+            return {"success": False, "error": "Invalid risk approval or broker changed"}
+        qty = allowed
+        if broker == "mt5":
             mt5_overview = mt5_client.get_account_overview()
-            is_cent = bool(mt5_overview.get("isCentAccount", False))
             mt5_mode = "mt5_live" if mt5_overview.get("mode") == "live" else "mt5_demo"
+            if not mt5_overview.get("accountNumber") or mt5_overview.get("currency") not in ("USD", "USC"):
+                return {"success": False, "error": "Unverified account or unsupported currency"}
             risk_rules = RiskManager.get_all_rules()
-            lot_unit_multiplier = 1000.0 if is_cent else 100000.0
-            is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
-            if is_crypto:
-                vol = float(qty)
-                logged_qty = vol
-            else:
-                requested_lots = float(qty) if qty <= 10.0 else float(qty) / lot_unit_multiplier
-                # Round down to the conventional FX 0.01-lot step. The MT5
-                # gateway applies the symbol-specific minimum/step afterwards.
-                vol = math.floor((requested_lots + 1e-12) * 100.0) / 100.0
-                logged_qty = vol * lot_unit_multiplier
-            if vol <= 0:
-                return {
-                    "success": False,
-                    "broker": "MetaTrader 5",
-                    "error": "Order rejected: calculated volume is not positive. Trade risk must not be increased to meet broker minimums.",
-                    "risk_assessment": assessment,
-                }
+            try:
+                vol = normalise_mt5_volume(qty / contract, info)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
             if edge_review is not None:
                 import os
                 from .entry_edge import TRIAL, allows_entry
@@ -238,18 +256,47 @@ class OrderExecutionService:
                                             norm_sym, edge_review, timezone.now())):
                     return {"success": False, "error": "Cent account or entry window not verified."}
                 strategy_version = TRIAL
+        else:
+            client = get_alpaca_client()
+        key = fingerprint([origin, intent_key or str(uuid4())])[:40]
+        audit = {**(execution_audit or {}), "origin": origin, "requested": requested_qty,
+                 "quantity_unit": quantity_unit, "approved_units": qty, "risk_assessment": assessment,
+                 "signal_id": signal_id, "reference_price": curr_price}
+        if signal_id:
+            audit.update(approval_hash=fingerprint([strategy_version, norm_sym, signal.timeframe, params]),
+                         timeframe=signal.timeframe)
+        if broker == "mt5":
+            audit.update(contract_size=contract, account=mt5_overview.get("accountNumber"),
+                         broker_symbol=info.name, lots=vol)
+        if TradeLog.objects.filter(status__in=["intent", "submitting", "uncertain", "unprotected", "partial", "closing", "accepted", "submitted"]).exists():
+            return {"success": False, "error": "Reconcile outstanding orders before opening exposure"}
+        trade_log, created = TradeLog.objects.get_or_create(intent_key=key, defaults=dict(
+            agent=agent, symbol=disp_sym, side=side, qty=0, status="intent",
+            initial_stop_loss=stop_loss, stop_loss=stop_loss, take_profit=take_profit,
+            mode=mt5_mode if broker == "mt5" else client.mode, strategy_version=strategy_version,
+            ai_reasoning=ai_reasoning or assessment.get("reason", ""), execution_audit=audit,
+            regime=journal.get("regime", ""), votes=journal.get("votes", {}),
+            session=journal.get("session", ""), news_state=journal.get("news_state", ""),
+            spread_pips=journal.get("spread_pips")))
+        if not created:
+            return {"success": False, "error": "Duplicate intent", "trade_log_id": str(trade_log.pk)}
+        transition(trade_log, "submitting")
+        if broker == "mt5":
             mt5_res = mt5_client.execute_order(
+                contract_size=contract, account_number=mt5_overview.get("accountNumber"),
                 symbol=disp_sym,
                 side=side,
                 volume=vol,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
-                comment=f"TF {agent.name if agent else 'AI'}"[:31],
-                max_risk_pct=float(risk_rules.get("max_risk_pct", 2.0)),
+                comment=key[:31],
+                max_risk_pct=min(float(risk_rules.get("max_risk_pct", 2.0)), assessment["max_risk_pct"]),
                 require_stop_loss=bool(risk_rules.get("require_stop_loss", True)),
                 min_rr_ratio=float(risk_rules.get("min_rr_ratio", 0.0)),
             )
             if not mt5_res.get("success"):
+                transition(trade_log, "uncertain" if mt5_res.get("uncertain") else "rejected",
+                           reason=mt5_res.get("error"))
                 return {
                     "success": False,
                     "broker": f"MetaTrader 5 ({mt5_overview.get('brokerName', 'Exness')})",
@@ -258,50 +305,22 @@ class OrderExecutionService:
                     "risk_audit": mt5_res.get("risk_audit"),
                 }
             ticket = mt5_res.get("ticket")
-            fill_price = float(mt5_res.get("entry_price") or curr_price)
+            fill_price = positive(mt5_res.get("entry_price"))
+            if not ticket or not fill_price or not positive(mt5_res.get("volume")):
+                transition(trade_log, "uncertain")
+                return {"success": False, "error": "Unverified fill. Reconcile with MT5."}
+            vol = mt5_res["volume"]
+            logged_qty = vol * contract
             protection_audit = mt5_res.get("protection_audit") or {}
             emergency_close = protection_audit.get("emergency_close") or {}
-            order_audit = {
-                **(execution_audit or {}),
-                "requested": {
-                    "symbol": disp_sym,
-                    "side": side.lower(),
-                    "requested_quantity": requested_qty,
-                    "risk_approved_quantity": float(qty),
-                    "stop_loss": stop_loss,
-                    "take_profit": take_profit,
-                    "reference_price": float(curr_price),
-                    "bypass_risk": bool(bypass_risk),
-                },
-                "risk_assessment": assessment,
-                "broker_risk": mt5_res.get("risk_audit"),
-                "broker_protection": protection_audit,
-                "broker_symbol": mt5_res.get("symbol"),
-                "broker_volume": float(mt5_res.get("volume") or vol),
-                "broker_ticket": ticket,
-                "broker_result": mt5_res.get("broker_result"),
-            }
-            trade_log = TradeLog.objects.create(
-                alpaca_order_id=f"MT5-{ticket}",
-                agent=agent,
-                symbol=disp_sym,
-                side=side.lower(),
-                qty=logged_qty,
-                entry_price=fill_price,
-                initial_stop_loss=stop_loss,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                status="closed" if emergency_close.get("success") else "open",
-                ai_reasoning=ai_reasoning or assessment.get("reason", ""),
-                mode=mt5_mode,
-                strategy_version=strategy_version,
-                regime=journal.get("regime", ""),
-                votes=journal.get("votes", {}),
-                session=journal.get("session", ""),
-                news_state=journal.get("news_state", ""),
-                spread_pips=journal.get("spread_pips"),
-                execution_audit=order_audit,
-            )
+            trade_log.execution_audit.update(broker_risk=mt5_res.get("risk_audit"), broker_protection=protection_audit,
+                broker_symbol=mt5_res.get("symbol"), broker_volume=vol, broker_ticket=ticket,
+                broker_result=mt5_res.get("broker_result"), partial=mt5_res.get("partial", False))
+            trade_log.alpaca_order_id = f"MT5-{ticket}"
+            trade_log.qty, trade_log.entry_price = logged_qty, fill_price
+            transition(trade_log, "closed" if emergency_close.get("success") else
+                       ("open" if mt5_res.get("protection_verified") else "unprotected"),
+                       partial=mt5_res.get("partial", False), units=logged_qty, price=fill_price)
             if emergency_close.get("success"):
                 trade_log.exit_price = emergency_close.get("closed_price")
                 trade_log.realized_pnl = emergency_close.get("profit")
@@ -322,7 +341,7 @@ class OrderExecutionService:
                 "side": side,
                 "qty": logged_qty,
                 "entry_price": fill_price,
-                "status": "closed_after_protection_failure" if emergency_close.get("success") else ("filled" if mt5_res.get("protection_verified") else "filled_protection_unverified"),
+                "status": "closed_after_protection_failure" if emergency_close.get("success") else (("partially_filled" if mt5_res.get("partial") else "filled") if mt5_res.get("protection_verified") else "filled_protection_unverified"),
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "protection_verified": bool(mt5_res.get("protection_verified")),
@@ -333,110 +352,27 @@ class OrderExecutionService:
                 "mt5_response": mt5_res,
             }
 
-        client = get_alpaca_client()
-
-        # Submit to Alpaca (fail closed if protective SL/TP bracket is rejected)
         try:
-            alpaca_response = client.place_order(
-                symbol=disp_sym,
-                qty=qty,
-                side=side,
-                order_type=order_type,
-                time_in_force="gtc",
-                limit_price=limit_price,
-                stop_loss_price=stop_loss,
-                take_profit_price=take_profit,
-            )
-        except AlpacaAPIError as exc:
-            # Never retry a protected order as an unprotected market/limit order.
-            require_sl = bool(RiskManager.get_rule_value("require_stop_loss", True))
-            if stop_loss is not None or take_profit is not None or (require_sl and not bypass_risk):
-                logger.error("Protected Alpaca order rejected; refusing unprotected fallback: %s", exc)
-                return {
-                    "success": False,
-                    "error": f"Order rejected by broker (refusing unprotected fallback without stop-loss/take-profit): {exc}",
-                    "risk_assessment": assessment,
-                }
-            logger.warning("Unprotected Alpaca order failed; retrying standard order: %s", exc)
-            try:
-                alpaca_response = client.place_order(
-                    symbol=disp_sym,
-                    qty=qty,
-                    side=side,
-                    order_type=order_type,
-                    time_in_force="gtc",
-                    limit_price=limit_price,
-                )
-            except AlpacaAPIError as second_exc:
-                logger.error("Alpaca order execution completely failed: %s", second_exc)
-                return {
-                    "success": False,
-                    "error": str(second_exc),
-                    "risk_assessment": assessment,
-                }
-
-        order_id = alpaca_response.get("id")
-        fill_price = float(alpaca_response.get("filled_avg_price") or curr_price)
-        status = alpaca_response.get("status", "submitted")
-
-        # 3. Log to database TradeLog
-        trade_log = TradeLog.objects.create(
-            alpaca_order_id=order_id,
-            agent=agent,
-            symbol=disp_sym,
-            side=side.lower(),
-            qty=qty,
-            entry_price=fill_price,
-            initial_stop_loss=stop_loss,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            status="open" if status in {"filled", "partially_filled", "new", "accepted", "submitted"} else status,
-            ai_reasoning=ai_reasoning or assessment.get("reason", ""),
-            mode=client.mode,
-            strategy_version=strategy_version,
-            regime=journal.get("regime", ""),
-            votes=journal.get("votes", {}),
-            session=journal.get("session", ""),
-            news_state=journal.get("news_state", ""),
-            spread_pips=journal.get("spread_pips"),
-            execution_audit={
-                **(execution_audit or {}),
-                "requested": {
-                    "symbol": disp_sym,
-                    "side": side.lower(),
-                    "requested_quantity": requested_qty,
-                    "risk_approved_quantity": float(qty),
-                    "stop_loss": stop_loss,
-                    "take_profit": take_profit,
-                    "reference_price": float(curr_price),
-                    "bypass_risk": bool(bypass_risk),
-                },
-                "risk_assessment": assessment,
-                "broker_order_id": order_id,
-                "broker_status": status,
-                "broker_response": {
-                    key: alpaca_response.get(key)
-                    for key in ("symbol", "qty", "side", "type", "status", "filled_avg_price", "filled_qty", "order_class")
-                    if key in alpaca_response
-                },
-            },
-        )
+            response = client.place_order(symbol=disp_sym, qty=qty, side=side, order_type=order_type,
+                time_in_force="gtc", limit_price=limit_price, stop_loss_price=stop_loss,
+                take_profit_price=take_profit, client_order_id=key)
+            trade_log = reconcile_entry(trade_log.pk, response)
+            if trade_log.qty:
+                trade_log = reconcile_entry(trade_log.pk, client.bracket_snapshot(response["id"]))
+        except (AlpacaAPIError, ValueError, KeyError) as exc:
+            trade_log.refresh_from_db()
+            transition(trade_log, "uncertain", reason=str(exc))
+            return {"success": False, "error": f"Broker error, refusing unprotected fallback: {exc}"}
         cls._link_signal(signal_id, trade_log)
-
-        return {
-            "success": True,
-            "order_id": order_id,
-            "trade_log_id": str(trade_log.id),
-            "symbol": disp_sym,
-            "side": side,
-            "qty": qty,
-            "entry_price": fill_price,
-            "status": status,
-            "stop_loss": stop_loss,
-            "take_profit": take_profit,
-            "risk_assessment": assessment,
-            "alpaca_order": alpaca_response,
-        }
+        return {"success": trade_log.status in ("accepted", "submitted", "open"),
+                "error": None if trade_log.status in ("accepted", "submitted", "open") else
+                    f"Order {trade_log.status}. Check broker fills and protection before retrying.",
+                "stop_loss": stop_loss, "take_profit": take_profit,
+                "order_id": trade_log.alpaca_order_id, "trade_log_id": str(trade_log.pk),
+                "symbol": disp_sym, "side": side, "qty": trade_log.qty,
+                "status": trade_log.status, "entry_price": trade_log.entry_price,
+                "protection_verified": trade_log.execution_audit.get("protection_verified"),
+                "risk_assessment": assessment}
 
     @classmethod
     def _journal_snapshot(cls, disp_sym: str) -> dict:
@@ -561,26 +497,9 @@ class OrderExecutionService:
             logger.warning("Could not link signal %s to trade %s: %s", signal_id, trade_log.id, exc)
 
     @classmethod
-    def _cancel_orders_for_symbol(cls, symbol: str) -> list[str]:
-        """
-        Cancel all open orders for a given symbol so that shares are freed
-        from 'held_for_orders' before we attempt to close the position.
-        Returns a list of cancelled order IDs.
-        """
-        client = get_alpaca_client()
-        try:
-            return client.cancel_orders_for_symbol(symbol)
-        except Exception:
-            return []
-
-    @classmethod
     def close_position(cls, symbol: str, qty: Optional[float] = None, exit_reason: str = "manual") -> dict[str, Any]:
         """
-        Liquidates an open position in Alpaca and updates TradeLog.
-
-        Important: Alpaca returns HTTP 403 with code 40310000
-        ("insufficient qty available") when open orders hold the shares.
-        We must cancel those orders FIRST to free the shares, then close.
+        Close one identifiable position. Do not cancel protective legs on a failed close.
         """
         disp_sym = format_display_symbol(symbol)
         clean_sym = normalize_symbol(symbol)
@@ -595,22 +514,32 @@ class OrderExecutionService:
             elif str(symbol).isdigit():
                 target_ticket = int(symbol)
             else:
-                for p in positions:
-                    pos_sym = p["symbol"].upper()
-                    if clean_sym in pos_sym or pos_sym in clean_sym or pos_sym in (disp_sym, symbol.upper()):
-                        target_ticket = p["ticket"]
-                        break
-
+                matches = [p for p in positions if normalize_symbol(p["symbol"]) == clean_sym]
+                if len(matches) == 1:
+                    target_ticket = matches[0]["ticket"]
+            if qty is not None:
+                return {"success": False, "error": "MT5 quantity closes require broker reconciliation"}
             if target_ticket:
+                row = TradeLog.objects.filter(alpaca_order_id=f"MT5-{target_ticket}",
+                    status__in=["open", "unprotected"]).first()
+                if row:
+                    account = row.execution_audit.get("account")
+                    if account and account != mt5_client.get_account_overview().get("accountNumber"):
+                        return {"success": False, "error": "MT5 account mismatch"}
+                    if not TradeLog.objects.filter(pk=row.pk, status=row.status).update(status="closing"):
+                        return {"success": False, "error": "Close already requested"}
+                    transition(row, "closing", ticket=target_ticket)
                 close_res = mt5_client.close_position(target_ticket)
+                if row and not close_res.get("success"):
+                    transition(row, "closing", details=close_res)
                 if not close_res.get("success"):
                     return close_res
                 # Match the closed broker ticket so other positions in the
                 # same pair remain open in the audit journal.
                 mt5_order_id = f"MT5-{target_ticket}"
-                for t in TradeLog.objects.filter(alpaca_order_id=mt5_order_id, status="open"):
+                for t in TradeLog.objects.filter(alpaca_order_id=mt5_order_id, status="closing"):
                     t.status = "closed"
-                    t.exit_price = close_res.get("closed_price") or 0.0
+                    t.exit_price = close_res.get("closed_price")
                     t.realized_pnl = close_res.get("profit")
                     t.fee_paid = close_res.get("fee_paid")
                     t.pnl_source = close_res.get("pnl_source", "unknown")
@@ -621,77 +550,37 @@ class OrderExecutionService:
                         t.mfe_r = exc.get("mfe_r")
                         t.mae_r = exc.get("mae_r")
                     t.save()
-                return close_res
+                return {**close_res, "status": "closed", "closed_at_price": close_res.get("closed_price")}
             return {"success": False, "error": f"No open MT5 position found for {symbol}"}
 
         client = get_alpaca_client()
 
-        # Step 1 – cancel any trailing-stop / stop-loss / bracket orders that
-        # are holding shares so the DELETE /v2/positions request can proceed.
-        cancelled_orders = cls._cancel_orders_for_symbol(clean_sym)
-        if not cancelled_orders:
-            # Also try the slash-format symbol (e.g. EUR/USD)
-            cancelled_orders = cls._cancel_orders_for_symbol(disp_sym)
-
-        # Give Alpaca a tiny moment to process the cancellations (non-blocking
-        # markets may need this) – use a short sleep only if we cancelled something.
-        if cancelled_orders:
-            import time as _time
-            _time.sleep(0.5)
-
-        # Step 2 – close the position
+        rows = list(TradeLog.objects.filter(mode=client.mode, symbol=disp_sym, status="open")[:2])
+        if len(rows) != 1 or not rows[0].entry_price:
+            return {"success": False, "error": "A single verified position is required"}
+        row = rows[0]
+        if qty is not None and (not positive(qty) or qty > row.qty):
+            return {"success": False, "error": "Invalid close quantity"}
         try:
-            close_resp = client.close_position(clean_sym, qty=qty)
+            position = client.get_position(clean_sym)
+            if (abs(float(position["qty"])) != row.qty
+                    or position["side"] != ("long" if row.side == "buy" else "short")):
+                return {"success": False, "error": "Position mismatch"}
+            if not TradeLog.objects.filter(pk=row.pk, status="open").update(status="closing"):
+                return {"success": False, "error": "Close already requested"}
+            row.execution_audit.update(close_units=row.qty, target_units=qty or row.qty,
+                                       prior_pnl=row.realized_pnl or 0, closed_units=0, close_id=None)
+            row.exit_reason = exit_reason
+            transition(row, "closing")
+            response = client.close_position(clean_sym, qty=qty or row.qty)
+            row.execution_audit["close_id"] = response.get("id")
+            row.save(update_fields=["execution_audit"])
+            row = reconcile_exit(row.pk, response)
+            return {"success": row.status in ("closed", "closing"), "status": row.status,
+                    "closed_at_price": row.exit_price, "details": response,
+                    "error": "Verify remaining position at broker" if row.status == "unprotected" else None}
         except AlpacaAPIError as exc:
-            # Try with slash format if unslashed failed
-            try:
-                close_resp = client.close_position(disp_sym, qty=qty)
-            except Exception:
-                return {
-                    "success": False,
-                    "error": str(exc),
-                    "hint": (
-                        "Alpaca rejected the close. "
-                        f"Cancelled orders before attempt: {cancelled_orders}. "
-                        "Check if there are still pending orders locking the shares."
-                    ),
-                }
-
-        # Update open trade logs for this symbol (same row, no duplicate leg).
-        open_trades = TradeLog.objects.filter(symbol=disp_sym, status="open")
-        current_px = latest_price(clean_sym)
-        fill_price = None
-        if isinstance(close_resp, dict):
-            raw_fill = close_resp.get("filled_avg_price") or close_resp.get("avg_fill_price")
-            if raw_fill is not None:
-                try:
-                    fill_price = float(raw_fill)
-                except (TypeError, ValueError):
-                    fill_price = None
-        if fill_price is not None:
-            current_px = fill_price
-        for t in open_trades:
-            t.status = "closed"
-            t.exit_price = current_px
-            t.exit_reason = exit_reason
-            t.closed_at = timezone.now()
-            t.pnl_source = "broker_fill" if fill_price is not None else "quote_estimate"
-            if t.entry_price:
-                # Realized P&L calculation
-                multiplier = 1 if t.side.lower() == "buy" else -1
-                t.realized_pnl = round((current_px - t.entry_price) * t.qty * multiplier, 2)
-            exc = cls._excursion_for_trade(t)
-            if exc:
-                t.mfe_r = exc.get("mfe_r")
-                t.mae_r = exc.get("mae_r")
-            t.save()
-
-        return {
-            "success": True,
-            "symbol": disp_sym,
-            "closed_at_price": current_px,
-            "details": close_resp,
-        }
+            return {"success": False, "error": str(exc)}
 
     @classmethod
     def cancel_order(cls, order_id: str) -> dict[str, Any]:
@@ -700,8 +589,12 @@ class OrderExecutionService:
         """
         client = get_alpaca_client()
         try:
+            row = TradeLog.objects.filter(alpaca_order_id=order_id, mode=client.mode,
+                status__in=["accepted", "submitted", "partial"]).first()
+            if not row:
+                return {"success": False, "error": "No pending entry for this broker"}
             resp = client.cancel_order(order_id)
-            TradeLog.objects.filter(alpaca_order_id=order_id).update(status="cancelled")
+            reconcile_entry(row.pk, client.bracket_snapshot(order_id))
             return {"success": True, "order_id": order_id, "details": resp}
         except AlpacaAPIError as exc:
             return {"success": False, "error": str(exc)}
@@ -787,7 +680,24 @@ class OrderExecutionService:
         archived_orphans = 0
         stale_cutoff = timezone.now() - timedelta(hours=24)
 
-        for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"), status="open"):
+        for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"),
+                                              status__in=["open", "closing", "unprotected", "submitting", "uncertain"]):
+            audit = trade.execution_audit
+            if audit.get("account") and overview.get("accountNumber") != audit["account"]:
+                continue
+            if trade.intent_key and not trade.alpaca_order_id and trade.mode == active_mt5_mode:
+                matches = [p for p in positions if getattr(p, "comment", "") == trade.intent_key[:31]
+                           and p.symbol == audit.get("broker_symbol") and getattr(p, "magic", 0) == 100200]
+                if len(matches) != 1:
+                    continue
+                pos = matches[0]
+                trade.alpaca_order_id = f"MT5-{pos.ticket}"
+                trade.qty = pos.volume * audit["contract_size"]
+                trade.entry_price = pos.price_open
+                audit.update(broker_ticket=pos.ticket, broker_volume=pos.volume)
+                # A recovered fill still needs independent stop risk verification.
+                transition(trade, "unprotected", recovered=True)
+                continue
             try:
                 ticket = int((trade.alpaca_order_id or "").removeprefix("MT5-"))
             except (TypeError, ValueError):
@@ -820,10 +730,10 @@ class OrderExecutionService:
             is_cross_mode_orphan = active_mt5_mode is not None and trade.mode != active_mt5_mode and trade.created_at < stale_cutoff
             is_stale_missing_ticket = active_mt5_mode is not None and trade.mode == active_mt5_mode and trade.created_at < stale_cutoff
             if is_cross_mode_orphan or is_stale_missing_ticket:
-                trade.status = "closed"
+                trade.status = "uncertain"
                 trade.pnl_source = "unverified_orphan"
                 trade.exit_reason = trade.exit_reason or "broker-close"
-                trade.closed_at = trade.closed_at or trade.updated_at or timezone.now()
+                trade.closed_at = None
                 if not trade.human_note:
                     trade.human_note = "Archived stale MT5 ticket absent from open positions and current account history."[:140]
                 trade.save()

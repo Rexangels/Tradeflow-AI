@@ -225,6 +225,7 @@ LESSON_TAG_CHOICES = (
 
 class TradeLog(TimeStampedModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    intent_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
     alpaca_order_id = models.CharField(max_length=64, unique=True, null=True, blank=True)
     agent = models.ForeignKey(Agent, null=True, blank=True, on_delete=models.SET_NULL, related_name="trade_logs")
     symbol = models.CharField(max_length=20)
@@ -265,7 +266,7 @@ class AISignal(TimeStampedModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     agent = models.ForeignKey(Agent, on_delete=models.CASCADE, related_name="signals")
     symbol = models.CharField(max_length=20)
-    timeframe = models.CharField(max_length=8)
+    timeframe = models.CharField(max_length=24)
     direction = models.CharField(max_length=10)  # long | short | neutral
     confidence = models.FloatField(default=0.0)
     reasoning = models.TextField(blank=True)

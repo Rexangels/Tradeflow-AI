@@ -9,11 +9,14 @@ Tests 4 structurally distinct, zero-lookahead playbooks across watched pairs:
 Anti-overfitting discipline:
 - Evaluates strictly on real broker candles (rejects synthetic_demo).
 - Splits every series into 60% In-Sample + 40% Locked Out-of-Sample.
-- Ranks candidates strictly by Out-of-Sample (OOS) expectancy & profit factor.
+- Ranks only on discovery data. Validates at most one candidate per symbol.
 """
 
 from __future__ import annotations
 
+from .fills import bracket, conversion, base_units
+from hashlib import sha256
+import json
 from datetime import datetime, timezone as dt_timezone
 from typing import Any, Optional
 
@@ -84,7 +87,7 @@ def precompute_features(candles: list[dict], symbol: str) -> dict[str, Any]:
     hours = [dt.hour for dt in dts]
     days = [dt.date() for dt in dts]
 
-    spec = classify_symbol(symbol, closes[-1] if closes else 1.0)
+    spec = classify_symbol(symbol, closes[0] if closes else 1.0)
     ema20 = _calculate_ema(closes, 20)
     ema50 = _calculate_ema(closes, 50)
     ema200 = _calculate_ema(closes, min(200, max(2, n - 1)))
@@ -144,6 +147,7 @@ def precompute_features(candles: list[dict], symbol: str) -> dict[str, Any]:
 
     return {
         "n": n,
+        "bars": candles,
         "opens": opens,
         "highs": highs,
         "lows": lows,
@@ -271,6 +275,13 @@ def _playbook_signal_at(playbook_id: str, feat: dict[str, Any], i: int, session_
     return None
 
 
+
+
+def qualified(stats):
+    return (stats["totalTrades"] >= 40 and stats["losses"] > 0 and stats["expectancy"] > 0
+            and stats["profitFactor"] >= 1.25 and stats["maxDrawdownPct"] <= 15)
+
+
 def simulate_playbook_fast(
     feat: dict[str, Any],
     symbol: str,
@@ -288,6 +299,7 @@ def simulate_playbook_fast(
     """O(N) simulation over feat[start_idx:end_idx] with spread, slippage, SL-first intrabar exits."""
     spec = feat["spec"]
     norm = normalize_symbol(symbol)
+    account = norm[-4:] if norm.endswith(("USDT", "USDC")) else "USD"
     is_crypto = spec["is_crypto"]
     fee_rate = 0.001 if is_crypto else 0.0
     slip_rate = 0.0005 if is_crypto else 0.0001
@@ -314,38 +326,8 @@ def simulate_playbook_fast(
         exe_low = feat["lows"][exe_idx]
         exe_close = feat["closes"][exe_idx]
 
-        # 1. Manage open position (SL-first intrabar ordering)
-        if pos is not None:
-            exited_px: Optional[float] = None
-            if pos["side"] == "buy":
-                pos["mfe"] = max(pos["mfe"], exe_high - pos["entry"])
-                if exe_low <= pos["sl"]:
-                    exited_px = pos["sl"] - half_spread - pos["sl"] * slip_rate
-                elif exe_high >= pos["tp"]:
-                    exited_px = pos["tp"] - half_spread - pos["tp"] * slip_rate
-            else:
-                pos["mfe"] = max(pos["mfe"], pos["entry"] - exe_low)
-                if exe_high >= pos["sl"]:
-                    exited_px = pos["sl"] + half_spread + pos["sl"] * slip_rate
-                elif exe_low <= pos["tp"]:
-                    exited_px = pos["tp"] + half_spread + pos["tp"] * slip_rate
-
-            if exited_px is not None:
-                qty = pos["qty"]
-                gross = (exited_px - pos["entry"]) * qty if pos["side"] == "buy" else (pos["entry"] - exited_px) * qty
-                exit_fee = abs(qty * exited_px) * fee_rate
-                net = gross - exit_fee - pos["entry_fee"]
-                cash += net
-                profits.append(net)
-                pos = None
-            elif breakeven_at_1r and not pos["be_moved"] and pos["mfe"] >= pos["sl_dist"]:
-                if pos["side"] == "buy":
-                    pos["sl"] = max(pos["sl"], pos["entry"] + half_spread + pos["entry"] * slip_rate)
-                else:
-                    pos["sl"] = min(pos["sl"], pos["entry"] - half_spread - pos["entry"] * slip_rate)
-                pos["be_moved"] = True
-
-        # 2. Check new signal on completed bar sig_idx -> enter at exe_open
+        bar = feat["bars"][exe_idx]
+        # 1. Check new signal on completed bar sig_idx -> enter at exe_open
         if pos is None and cash > 0:
             side = _playbook_signal_at(playbook_id, feat, sig_idx, session_filter)
             if side is not None:
@@ -369,12 +351,10 @@ def simulate_playbook_fast(
                     )
                     if entry_px > 0:
                         risk_budget = cash * risk_pct
-                        qty = risk_budget / sl_dist
-                        # Cap notional for unleveraged safety (50x FX leverage ceiling proxy)
-                        max_notional = cash * (2.0 if is_crypto else 50.0)
-                        qty = min(qty, max_notional / entry_px)
+                        rate = conversion(norm, entry_px, bar, account)
+                        qty = base_units(risk_budget, cash * (2 if is_crypto else 50), entry_px, sl_dist, rate)
                         if qty > 0:
-                            entry_fee = qty * entry_px * fee_rate
+                            entry_fee = qty * entry_px * fee_rate * rate
                             sl = entry_px - sl_dist if side == "buy" else entry_px + sl_dist
                             tp = entry_px + sl_dist * eff_rr if side == "buy" else entry_px - sl_dist * eff_rr
                             pos = {
@@ -389,10 +369,34 @@ def simulate_playbook_fast(
                                 "be_moved": False,
                             }
 
+        # 2. Manage open position (SL-first intrabar ordering)
+        if pos is not None:
+            move = exe_high - pos["entry"] if pos["side"] == "buy" else pos["entry"] - exe_low
+            pos["mfe"] = max(pos["mfe"], move)
+            exited_px, _ = bracket(pos, exe_open, exe_high, exe_low, half_spread, slip_rate)
+            if exited_px is None and sig_idx == stop_i - 1:
+                direction = 1 if pos["side"] == "buy" else -1
+                exited_px = exe_close - direction * (half_spread + exe_close * slip_rate)
+            if exited_px is not None:
+                qty = pos["qty"]
+                gross = (exited_px - pos["entry"]) * qty if pos["side"] == "buy" else (pos["entry"] - exited_px) * qty
+                exit_fee = abs(qty * exited_px) * fee_rate
+                net = (gross - exit_fee) * conversion(norm, exited_px, bar, account) - pos["entry_fee"]
+                cash += net
+                profits.append(net)
+                pos = None
+            elif breakeven_at_1r and not pos["be_moved"] and pos["mfe"] >= pos["sl_dist"]:
+                if pos["side"] == "buy":
+                    pos["sl"] = max(pos["sl"], pos["entry"] + half_spread + pos["entry"] * slip_rate)
+                else:
+                    pos["sl"] = min(pos["sl"], pos["entry"] - half_spread - pos["entry"] * slip_rate)
+                pos["be_moved"] = True
+
         # Mark-to-market drawdown
         eq = cash
         if pos is not None:
-            eq += (exe_close - pos["entry"]) * pos["qty"] if pos["side"] == "buy" else (pos["entry"] - exe_close) * pos["qty"]
+            sign = 1 if pos["side"] == "buy" else -1
+            eq += sign * (exe_close - pos["entry"]) * pos["qty"] * conversion(norm, exe_close, bar, account) - pos["entry_fee"]
         peak = max(peak, eq)
         if peak > 0:
             max_dd = max(max_dd, ((peak - eq) / peak) * 100.0)
@@ -421,6 +425,11 @@ def simulate_playbook_fast(
     }
 
 
+def discovery_rank(row):
+    stats = row["full"]
+    return qualified(stats), stats["profitFactor"], stats["returnPct"], stats["totalTrades"]
+
+
 def screen_strategy_edge(
     symbols: list[str],
     *,
@@ -434,10 +443,9 @@ def screen_strategy_edge(
     session_filter: str = "london_ny",
     candles_by_symbol: Optional[dict[str, list[dict]]] = None,
 ) -> dict[str, Any]:
-    """Run all 4 playbooks across symbols with 60/40 In-Sample / Locked Out-of-Sample ranking."""
+    """Rank on discovery data and test only the selected candidate on the holdout."""
     results: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
-    playbook_meta = {p["id"]: p for p in PLAYBOOKS}
 
     for raw_sym in symbols:
         disp_sym = format_display_symbol(raw_sym)
@@ -456,67 +464,35 @@ def screen_strategy_edge(
                 skipped.append({"symbol": disp_sym, "reason": "Synthetic demo candles rejected."})
                 continue
 
-            feat = precompute_features(candles, norm_sym)
-            split_idx = int(feat["n"] * 0.60)
-
+            from .backtests import validate_candles
+            validate_candles(candles)
+            split = int(len(candles) * .6)
+            discovery = precompute_features(candles[:split], norm_sym)
+            params = dict(starting_balance=starting_balance, risk_pct=risk_pct, atr_mult=atr_mult,
+                          rr_mult=rr_mult, breakeven_at_1r=breakeven_at_1r, session_filter=session_filter)
+            candidates = []
             for pb in PLAYBOOKS:
-                pb_id = pb["id"]
-                full = simulate_playbook_fast(
-                    feat, norm_sym, pb_id,
-                    start_idx=55, end_idx=feat["n"] - 1,
-                    starting_balance=starting_balance, risk_pct=risk_pct,
-                    atr_mult=atr_mult, rr_mult=rr_mult,
-                    breakeven_at_1r=breakeven_at_1r, session_filter=session_filter,
-                )
-                oos = simulate_playbook_fast(
-                    feat, norm_sym, pb_id,
-                    start_idx=split_idx, end_idx=feat["n"] - 1,
-                    starting_balance=starting_balance, risk_pct=risk_pct,
-                    atr_mult=atr_mult, rr_mult=rr_mult,
-                    breakeven_at_1r=breakeven_at_1r, session_filter=session_filter,
-                )
-
-                # Strict anti-overfitting promotion gate:
-                # PASS requires BOTH Full-Window AND Locked Out-of-Sample profitability.
-                if (
-                    full["totalTrades"] >= 12
-                    and oos["totalTrades"] >= 5
-                    and full["netProfit"] > 0
-                    and oos["netProfit"] > 0
-                    and oos["profitFactor"] >= 1.2
-                    and full["profitFactor"] >= 1.2
-                    and full["maxDrawdownPct"] <= 15.0
-                ):
-                    verdict = "PASS"
-                elif full["totalTrades"] >= 5 and oos["netProfit"] > 0 and full["netProfit"] > 0:
-                    verdict = "MARGINAL"
-                else:
-                    verdict = "FAIL"
-
-                results.append({
-                    "symbol": disp_sym,
-                    "timeframe": timeframe,
-                    "dataSource": src,
-                    "barsChecked": feat["n"],
-                    "playbookId": pb_id,
-                    "playbookName": playbook_meta[pb_id]["name"],
-                    "playbookRegime": playbook_meta[pb_id]["regime"],
-                    "verdict": verdict,
-                    "full": full,
-                    "outOfSample": oos,
+                stats = simulate_playbook_fast(discovery, norm_sym, pb["id"], start_idx=55,
+                                               end_idx=split-1, **params)
+                candidates.append({
+                    "symbol": disp_sym, "timeframe": timeframe, "dataSource": src, "barsChecked": split,
+                    "playbookId": pb["id"], "playbookName": pb["name"], "playbookRegime": pb["regime"],
+                    "verdict": "MARGINAL" if qualified(stats) else "FAIL",
+                    "full": stats, "outOfSample": None,
                 })
+            winner = max(candidates, key=discovery_rank)
+            if qualified(winner["full"]) and src not in {"unknown", "mixed", None}:
+                frozen = [norm_sym, timeframe, winner["playbookId"], params, candles[split]["time"]]
+                winner["configHash"] = sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
+                validation = simulate_playbook_fast(precompute_features(candles, norm_sym), norm_sym,
+                    winner["playbookId"], start_idx=split-1, end_idx=len(candles)-1, **params)
+                winner["outOfSample"] = validation
+                winner["verdict"] = "PASS" if qualified(validation) else "FAIL"
+            results.extend(candidates)
         except Exception as exc:
             skipped.append({"symbol": disp_sym, "reason": str(exc)})
 
-    verdict_rank = {"PASS": 0, "MARGINAL": 1, "FAIL": 2}
-    results.sort(
-        key=lambda r: (
-            verdict_rank.get(r["verdict"], 2),
-            -float(r["outOfSample"]["profitFactor"]),
-            -float(r["outOfSample"]["returnPct"]),
-            -int(r["full"]["totalTrades"]),
-        )
-    )
+    results.sort(key=discovery_rank, reverse=True)
 
     pass_rows = [r for r in results if r["verdict"] == "PASS"]
     marginal_rows = [r for r in results if r["verdict"] == "MARGINAL"]

@@ -47,7 +47,18 @@ class MarketDataFeaturesQuerySerializer(serializers.Serializer):
         return attrs
 
 
+class LinearContractSerializer(serializers.Serializer):
+    contractSize = serializers.FloatField(min_value=1e-12)
+    tickSize = serializers.FloatField(min_value=1e-12)
+    minLots = serializers.FloatField(min_value=1e-12)
+    maxLots = serializers.FloatField(min_value=1e-12)
+    lotStep = serializers.FloatField(min_value=1e-12)
+    marginRate = serializers.FloatField(min_value=1e-12)
+
+
 class BacktestSettingsSerializer(serializers.Serializer):
+    accountCurrency = serializers.ChoiceField(choices=("USD", "USC", "USDT", "USDC"), required=False)
+    instrumentContract = LinearContractSerializer(required=False)
     startingBalance = serializers.FloatField(min_value=1, default=10000)
     feeRate = serializers.FloatField(min_value=0, max_value=0.02, default=0.001)
     slippageRate = serializers.FloatField(min_value=0, max_value=0.02, default=0.0005)

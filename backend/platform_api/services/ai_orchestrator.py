@@ -130,7 +130,7 @@ def _handle_watch_intents(user, thread: Any, message: str) -> Optional[dict[str,
 def handle_chat(user, payload: dict[str, Any]) -> dict[str, Any]:
     thread = _resolve_thread(user, payload)
     user_msg = payload["message"]
-    ChatMessage.objects.create(thread=thread, role="user", content=user_msg)
+    message_record = ChatMessage.objects.create(thread=thread, role="user", content=user_msg)
 
     # 1a. Check for tracking/watch intent first (e.g. "set a timer to track GBP/USD")
     watch_result = _handle_watch_intents(user, thread, user_msg)
@@ -150,7 +150,7 @@ def handle_chat(user, payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 1b. Check for explicit trade execution intent (e.g., "buy EUR/USD", "close position", "let buy it")
-    execution_result = _handle_trade_intents(user, thread, user_msg)
+    execution_result = _handle_trade_intents(user, thread, user_msg, intent_key=str(message_record.id))
     if execution_result:
         ChatMessage.objects.create(
             thread=thread,
@@ -184,8 +184,8 @@ def handle_chat(user, payload: dict[str, Any]) -> dict[str, Any]:
         if proposal:
             reply_message.metadata = {
                 "trade_proposal": {
-                    key: proposal[key]
-                    for key in ("symbol", "side", "stop_loss", "take_profit", "qty")
+                    key: proposal.get(key, "units")
+                    for key in ("symbol", "side", "stop_loss", "take_profit", "qty", "quantity_unit")
                 }
             }
             reply_message.save(update_fields=["metadata"])
@@ -332,6 +332,7 @@ def run_agent_cycle(user, agent: Optional[Agent] = None, symbol: Optional[str] =
                     f"Top-Down Institutional Cycle ({mtf['confluence_quality']}, {round(mtf['composite_score'], 1)}% score): "
                     f"4H {mtf['macro_bias_4h']} bias confirmed on M15 trigger. Session: {session_info['primary_session']}."
                 ),
+                origin="agent",
                 signal_id=str(sig_record.id) if sig_record else None,
             )
             if order_res.get("success"):
@@ -608,6 +609,7 @@ def _extract_last_proposed_plan(thread: Optional[ChatThread]) -> dict[str, Any]:
             "side": side,
             "stop_loss": float(sl_match.group(1)),
             "take_profit": float(tp_match.group(1)),
+            "quantity_unit": "lots" if size_match.group(2) else "units",
             "qty": float(qty_value.replace(",", "")),
             "message_id": str(proposal_message.id),
             "created_at": proposal_message.created_at.isoformat(),
@@ -617,7 +619,7 @@ def _extract_last_proposed_plan(thread: Optional[ChatThread]) -> dict[str, Any]:
     return {}
 
 
-def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str, Any]]:
+def _handle_trade_intents(user, thread: Any, message: str, intent_key=None) -> Optional[dict[str, Any]]:
     """
     Parses natural language execution commands like:
     - 'buy 1000 EUR/USD'
@@ -635,11 +637,12 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         client = OrderExecutionService.get_open_positions()
         closed_count = 0
         for p in client:
-            OrderExecutionService.close_position(p["symbol"])
-            closed_count += 1
+            result = OrderExecutionService.close_position(str(p.get("ticket") or p["symbol"]))
+            if result.get("status") == "closed":
+                closed_count += 1
         return {
             "action": "close_all",
-            "summary": f"Liquidated {closed_count} open positions across the active broker account.",
+            "summary": f"Confirmed {closed_count} of {len(client)} closes. Check the broker for remaining positions.",
         }
 
     # Trailing Stop intent: e.g. "trail AAPL by 5%" or "trailing stop AAPL 5%"
@@ -683,7 +686,7 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         if res.get("success"):
             return {
                 "action": "close_position",
-                "summary": f"Successfully closed position for {target_sym} at {res.get('closed_at_price')}.",
+                "summary": f"Close for {target_sym} confirmed at {res.get('closed_at_price')}." if res.get("status") == "closed" else f"Close for {target_sym} awaiting broker confirmation.",
             }
         return {"action": "close_position", "summary": f"Could not close position for {target_sym}: {res.get('error')}"}
 
@@ -775,9 +778,14 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         res = OrderExecutionService.execute_order(
             symbol=disp_sym, side=side, qty=qty,
             stop_loss=stop_loss, take_profit=take_profit,
+            intent_key=proposed.get("message_id") or intent_key,
+            origin="chat", quantity_unit=proposed.get("quantity_unit", "units") if proposed_matches_symbol else "units",
             agent=agent, ai_reasoning=f"Chat confirmation ('{message}') on {disp_sym}.",
             execution_audit={"proposal_message_id": proposed.get("message_id"), "proposal_symbol": proposed.get("symbol")},
         )
+        if res.get("status") in ("accepted", "submitted", "partial", "unprotected", "uncertain"):
+            return {"action": "order_reconciliation", "details": res,
+                    "summary": f"Order {res.get('order_id')} is {res['status']}. Check broker fills and protection before retrying."}
         if res.get("success"):
             if res.get("protection_verified") is False:
                 emergency = res.get("emergency_close") or {}
@@ -993,12 +1001,16 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
             stop_loss=sl,
             take_profit=tp,
             agent=agent,
+            intent_key=intent_key, origin="chat" if trade_match else "scanner", quantity_unit="lots" if lot_match else "units",
             ai_reasoning=f"Chat execution requested by user: '{message}'",
         )
 
         broker_name = res.get("broker") or ("MetaTrader 5 (Exness Demo)" if active_broker == "mt5" else "Alpaca Paper")
         vol_label = f"{res.get('volume', qty)} lot" if active_broker == "mt5" else f"{qty} units"
 
+        if res.get("status") in ("accepted", "submitted", "partial", "unprotected", "uncertain"):
+            return {"action": "order_reconciliation", "details": res,
+                    "summary": f"Order {res.get('order_id')} is {res['status']}. Check broker fills and protection before retrying."}
         if res.get("success"):
             if res.get("protection_verified") is False:
                 emergency = res.get("emergency_close") or {}
@@ -1132,7 +1144,7 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
                     current_price=float(mtf["entry_price"]),
                     stop_loss=mtf["stop_loss"],
                 )
-                unit_lbl = "lot" if OrderExecutionService.get_active_broker() == "mt5" else "units"
+                unit_lbl = "units"
                 suggested_size_str = f", Suggested Risk-Sized Qty: {dyn_size} {unit_lbl}"
 
             plan_str = (
@@ -1269,7 +1281,7 @@ def _collect_contexts(user, payload: dict[str, Any], thread: Optional[ChatThread
             swing_bonus = [r for r in _scan_watchlist_opportunities(mode="swing") if r["tradeable"]]
         scan_results = []
         active_broker = OrderExecutionService.get_active_broker()
-        unit_lbl = "lot" if active_broker == "mt5" else "units"
+        unit_lbl = "units"
         for r in scanned:
             size_str = ""
             if r["tradeable"] and r.get("entry_price") and r.get("stop_loss") and r.get("suggested_side"):

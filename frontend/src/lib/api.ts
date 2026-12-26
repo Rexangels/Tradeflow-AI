@@ -79,10 +79,18 @@ async function fetchWithFallback(path: string, init: RequestInit): Promise<Respo
 
   for (const base of orderedBases) {
     try {
-      const response = await fetch(`${base}/api/v1${path}`, init);
+      const headers = new Headers(init?.headers);
+      if (!["GET", "HEAD", "OPTIONS"].includes(init?.method?.toUpperCase() ?? "GET")) {
+        const token = await fetch(`${base}/api/v1/admin/csrf`, { credentials: "include", cache: "no-store" });
+        if (!token.ok) throw new Error("Could not initialize a secure session");
+        headers.set("X-CSRFToken", (await token.json()).csrfToken);
+      }
+      const response = await fetch(`${base}/api/v1${path}`, { ...init, headers });
       activeApiBase = base;
       return response;
     } catch (err) {
+      // A lost response may follow an accepted order. Never replay mutations across ports.
+      if (!["GET", "HEAD"].includes(init?.method?.toUpperCase() ?? "GET")) throw err;
       lastError = err;
     }
   }
@@ -327,7 +335,7 @@ export interface ScreenerRow {
   playbookRegime: string;
   verdict: "PASS" | "MARGINAL" | "FAIL";
   full: ScreenerMetrics;
-  outOfSample: ScreenerMetrics;
+  outOfSample: ScreenerMetrics | null;
 }
 
 export interface StrategyScreenerResponse {
@@ -534,12 +542,13 @@ export const api = {
     stop_loss?: number;
     take_profit?: number;
     ai_reasoning?: string;
-    bypass_risk?: boolean;
+    quantity_unit?: "units" | "lots";
   }) =>
     request<{ success: boolean; order_id: string; trade_log_id: string; entry_price: number; error?: string }>(
       "/trading/orders",
       {
         method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
         body: JSON.stringify(payload),
       },
     ),

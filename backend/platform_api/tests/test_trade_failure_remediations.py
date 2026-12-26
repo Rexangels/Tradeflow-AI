@@ -131,7 +131,7 @@ class TradeFailureRemediationTests(TestCase):
 
         orphan.refresh_from_db()
         self.assertEqual(report["archived_orphans"], 1)
-        self.assertEqual(orphan.status, "closed")
+        self.assertEqual(orphan.status, "uncertain")
         self.assertEqual(orphan.pnl_source, "unverified_orphan")
         self.assertIsNone(orphan.realized_pnl)
 
@@ -252,7 +252,7 @@ class TradeFailureRemediationTests(TestCase):
 
     def test_live_ungraduated_account_enforces_probation_risk_and_position_caps(self):
         # Fewer than 50 verified closed trades -> live account is capped at 0.5% target risk & max 2 open positions
-        lots = RiskManager.calculate_position_size(
+        units = RiskManager.calculate_position_size(
             symbol="EUR/USD",
             side="sell",
             current_price=1.1000,
@@ -260,7 +260,7 @@ class TradeFailureRemediationTests(TestCase):
             account_data={"broker": "mt5", "mode": "live", "equity": 10000.0, "isCentAccount": False},
         )
         # 0.5% of $10,000 = $50 risk / 25 pips ($250/lot) = 0.20 lots (half of un-gated 1% = 0.40 lots)
-        self.assertAlmostEqual(lots, 0.20, places=2)
+        self.assertAlmostEqual(units, 20000, places=2)
 
     def test_scan_markets_respects_active_profile_london_ny_session_filter(self):
         AppSetting.objects.create(

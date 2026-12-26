@@ -92,7 +92,9 @@ class DiagnosticsTests(SimpleTestCase):
 
 
 class ScanCommandTests(TestCase):
-    def test_flip_writes_signal_once(self):
+    @patch.dict("os.environ", TRADEFLOW_EDGE_POLICY="")
+    @patch("platform_api.services.session_filter.SessionFilterService.is_symbol_tradeable_in_session", return_value=(True, None))
+    def test_flip_writes_signal_once(self, _session):
         from django.core.management import call_command
         from platform_api.models import AISignal
 

@@ -288,6 +288,7 @@ class MT5Client:
                 "side": side,
                 "qty": qty_val,
                 "volume": qty_val,
+                "quantity_unit": "lots",
                 "avg_entry_price": entry_px,
                 "entry_price": entry_px,
                 "current_price": curr_px,
@@ -336,11 +337,24 @@ class MT5Client:
                 return c
         return None
 
+    def instrument(self, symbol):
+        if not MT5_AVAILABLE or not self._ensure_ipc_ready():
+            raise ValueError("MT5 unavailable")
+        name = self._resolve_symbol(symbol)
+        info = mt5.symbol_info(name) if name else None
+        for field in ("trade_contract_size", "trade_tick_size", "volume_step", "volume_min", "volume_max"):
+            value = float(getattr(info, field, 0) or 0)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Missing MT5 metadata: {field}")
+        return info
+
     def execute_order(
         self,
         symbol: str,
         side: str,  # "buy" | "sell"
-        volume: float = 0.01,
+        volume: float,
+        contract_size: float,
+        account_number: str,
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
         comment: str = "TradeFlow AI",
@@ -537,19 +551,35 @@ class MT5Client:
         else:
             risk_audit = {"calculation": "not_available", "reason": "stop-loss not supplied"}
 
+        if (str(account_info.login) != account_number or account_info.currency not in ("USD", "USC")
+                or not math.isfinite(account_info.equity) or not stop_loss
+                or sym_info.trade_contract_size != contract_size or final_volume > volume + 1e-10):
+            return {"success": False, "error": "MT5 account or contract mismatch"}
+        margin = mt5.order_calc_margin(order_type, actual_symbol, final_volume, price)
+        if (margin is None or not math.isfinite(margin) or margin <= 0
+                or not math.isfinite(account_info.margin_free) or margin > account_info.margin_free):
+            return {"success": False, "error": "Insufficient or unverified margin"}
+        risk_audit.update(margin=margin, contract_size=contract_size)
         order_started_at = time.time()
         result = mt5.order_send(request)
         if result is None:
             err_code, err_desc = mt5.last_error()
-            return {"success": False, "error": f"MT5 order_send returned None: {err_desc} ({err_code})"}
+            return {"success": False, "uncertain": True, "error": f"MT5 order_send returned None: {err_desc} ({err_code})"}
 
-        if result.retcode != mt5.TRADE_RETCODE_DONE:
+        partial = result.retcode == mt5.TRADE_RETCODE_DONE_PARTIAL
+        if result.retcode != mt5.TRADE_RETCODE_DONE and not partial:
             return {
                 "success": False,
                 "error": f"MT5 order rejected: {result.comment} (Retcode: {result.retcode})",
+                "uncertain": result.retcode in (mt5.TRADE_RETCODE_PLACED, mt5.TRADE_RETCODE_TIMEOUT),
                 "retcode": result.retcode,
             }
 
+        filled = float(result.volume or 0)
+        if not math.isfinite(filled) or not 0 < filled <= final_volume + 1e-8:
+            return {"success": False, "uncertain": True, "error": "Unverified MT5 fill volume"}
+        partial = partial or filled < final_volume - 1e-8
+        final_volume = filled
         position = None
         position_lookup_error = None
         for _ in range(10):
@@ -661,11 +691,12 @@ class MT5Client:
 
         return {
             "success": True,
-            "ticket": result.order,
+            "ticket": position.ticket if position else result.order,
+            "partial": partial,
             "symbol": actual_symbol,
             "side": side.lower(),
             "volume": final_volume,
-            "entry_price": result.price,
+            "entry_price": actual_entry or result.price,
             "stop_loss": expected_sl,
             "take_profit": expected_tp,
             "risk_audit": risk_audit,
@@ -730,45 +761,21 @@ class MT5Client:
         }
 
         result = mt5.order_send(request)
-        if not result or result.retcode != mt5.TRADE_RETCODE_DONE:
-            comment = result.comment if result else "No response"
-            return {"success": False, "error": f"Close failed: {comment}"}
+        if result and result.retcode == mt5.TRADE_RETCODE_DONE_PARTIAL:
+            return {"success": False, "partial": True, "filled_qty": result.volume, "closed_price": result.price,
+                    "error": "Partial close, reconcile remaining position"}
+        if not result or result.retcode != mt5.TRADE_RETCODE_DONE or not result.price:
+            return {"success": False, "error": "Close not confirmed"}
+        if mt5.positions_get(ticket=ticket_int) != ():
+            return {"success": False, "error": "Position closure requires reconciliation"}
 
-        # Prefer completed broker history so the journal can include realized
-        # P&L and costs when the terminal exposes the deals.
-        try:
-            history = mt5.history_deals_get(position=position.identifier or position.ticket)
-        except Exception:
-            history = None
-        if history:
-            gross_profit = sum(float(getattr(deal, "profit", 0.0) or 0.0) for deal in history)
-            costs = sum(
-                float(getattr(deal, "commission", 0.0) or 0.0)
-                + float(getattr(deal, "swap", 0.0) or 0.0)
-                + float(getattr(deal, "fee", 0.0) or 0.0)
-                for deal in history
-            )
-            account_info = mt5.account_info()
-            divisor = 100.0 if account_info and ("usc" in account_info.currency.lower() or "cent" in account_info.currency.lower()) else 1.0
-            realized_profit = round(gross_profit / divisor, 2)
-            fee_paid = round(-costs / divisor, 2)
-            pnl_source = "broker_history_net"
-        else:
-            # Position profit is broker-reported but does not reconcile all
-            # round-trip costs, so the benchmark can label it as an estimate.
-            account_info = mt5.account_info()
-            divisor = 100.0 if account_info and ("usc" in account_info.currency.lower() or "cent" in account_info.currency.lower()) else 1.0
-            realized_profit = round(float(position.profit) / divisor, 2)
-            fee_paid = None
-            pnl_source = "broker_float_at_close"
-
+        summary = self.get_closed_position_summary(ticket_int)
+        if not summary:
+            return {"success": False, "error": "Close acknowledged, waiting for complete deal history"}
         return {
             "success": True,
             "ticket": ticket_int,
-            "closed_price": result.price,
-            "profit": realized_profit,
-            "fee_paid": fee_paid,
-            "pnl_source": pnl_source,
+            **summary,
         }
 
     def get_closed_position_summary(self, ticket: int | str) -> Optional[dict[str, Any]]:
@@ -793,7 +800,9 @@ class MT5Client:
             getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
         }
         closing = [deal for deal in deals if getattr(deal, "entry", None) in out_entries]
-        if not closing:
+        entered = sum(float(getattr(d, "volume", 0)) for d in deals if getattr(d, "entry", None) == getattr(mt5, "DEAL_ENTRY_IN", 0))
+        exited = sum(float(getattr(d, "volume", 0)) for d in closing)
+        if not closing or not entered or not math.isclose(entered, exited, abs_tol=1e-8):
             return None
 
         gross = sum(float(getattr(deal, "profit", 0.0) or 0.0) for deal in deals)
@@ -821,7 +830,7 @@ class MT5Client:
         close_time = getattr(last_close, "time", None)
         closed_at = datetime.fromtimestamp(close_time, tz=dt_timezone.utc) if close_time else None
         return {
-            "closed_price": float(getattr(last_close, "price", 0.0) or 0.0),
+            "closed_price": sum(float(d.volume) * float(d.price) for d in closing) / exited,
             "profit": round(gross / divisor, 2),
             "fee_paid": round(-costs / divisor, 2),
             "pnl_source": "broker_history_net",

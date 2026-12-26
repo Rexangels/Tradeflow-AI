@@ -174,6 +174,12 @@ class AlpacaClient:
     def get_order(self, order_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v2/orders/{order_id}")
 
+    def lookup_intent(self, key):
+        return self._request("GET", "/v2/orders:by_client_order_id", params={"client_order_id": key})
+
+    def bracket_snapshot(self, order_id):
+        return self._request("GET", f"/v2/orders/{order_id}", params={"nested": "true"})
+
     def place_order(
         self,
         symbol: str,

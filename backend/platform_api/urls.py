@@ -1,3 +1,4 @@
+from .authentication import csrf_token
 from django.urls import path
 
 from .forex_views import (
@@ -47,6 +48,7 @@ from .views import (
 urlpatterns = [
     # Core Platform
     path("health", HealthView.as_view()),
+    path("admin/csrf", csrf_token),
     path("admin/session", AdminSessionView.as_view()),
     path("agents", AgentsView.as_view()),
     path("strategies/catalog", StrategyCatalogView.as_view()),

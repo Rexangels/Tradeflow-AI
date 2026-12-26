@@ -9,7 +9,11 @@ from platform_api.services.risk_manager import RiskManager
 
 class Phase2InstitutionalEdgeTests(TestCase):
     def test_economic_calendar_events_structure(self):
-        events = EconomicCalendarService.get_upcoming_events(hours_ahead=24)
+        from django.utils import timezone
+        now = timezone.now()
+        raw = {"country": "USD", "date": now.isoformat(), "title": "Test", "impact": "High"}
+        with patch.object(EconomicCalendarService, "_CACHE", {"events_raw": [raw], "fetched_at": now}):
+            events = EconomicCalendarService.get_upcoming_events(hours_ahead=24)
         self.assertIsInstance(events, list)
         self.assertGreater(len(events), 0)
         first = events[0]
