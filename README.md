@@ -2,6 +2,10 @@
 
 TradeFlow AI is now structured as a Django-backed crypto strategy research platform with a React frontend.
 
+## Audit history
+
+Read the [P0 change log](docs/p0-change-log.md) for implementation decisions, regression coverage and migration notes. The [second audit](docs/p0-second-audit.md) records offline evidence, unresolved risks and the gold replay. Historical PASS labels do not authorize routing.
+
 ## Architecture
 
 - `backend`: Django + Django REST Framework backend

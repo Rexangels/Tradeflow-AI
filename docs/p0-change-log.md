@@ -1,0 +1,35 @@
+# P0 change log
+
+## 2026-12-26
+
+The [original review](https://github.com/Rexangels/Tradeflow-AI/blob/6de4967/docs/QUANTITATIVE_ENGINEERING_AUDIT_2026-12-26.md) examined 677bb3f. This round started at c7db52f. Implementation commit 334d1d5 contains the code, migration, regression tests and replay script. Finding numbers follow the original table, including gaps. See the [second audit](p0-second-audit.md) for results.
+
+All paths below are relative to backend/platform_api unless stated otherwise. Each row has a corresponding test prefix in [test_p0.py](../backend/platform_api/tests/test_p0.py).
+
+| ID | Decision and location | Reason and regression evidence |
+| --- | --- | --- |
+| P0-01 | Both simulators enter before checking brackets in services/backtests.py and strategy_screener.py. | A new position faces risk immediately. Mirror a stop and a target on the entry candle for buys and sells. |
+| P0-02 | Each execution bar has one entry phase. A position carried into the bar consumes its opening opportunity. | A later exit cannot create an earlier fill. Force a repeating signal in each of the four playbooks and the trend engine. |
+| P0-03 | services/fills.py applies opening gaps before intrabar extremes. Stop gaps take the adverse open. Target gaps are capped at the target. Both include directional half-spread and slippage. | Prevent favorable imaginary stop fills. Tests include adverse gaps, favorable gaps, and ambiguous bars. These are midpoint assumptions. Stop wins if the intrabar path is unknown. |
+| P0-04 | Linear P&L uses base units times price movement times quote-to-account rate. Size, fees, marks, exits and benchmark use converted values. | A yen result is not a dollar amount. USD/JPY uses reciprocal price. EUR/GBP needs a time-aligned GBPUSD value in each relevant bar’s conversionRates. USC uses 100 account units per dollar. Gold and BTC fixtures cover contract size and denomination. |
+| P0-06 | _calculate_walk_forward scores only after historical warm-up, with disjoint test intervals aligned to the most recent data. | A strategy losing less than its benchmark could pass. Require three folds, 40 closed trades, positive net expectancy, positive average absolute and excess returns, at least half profitable folds and 60% benchmark wins. |
+| P0-07 | Screener ranks on 60% discovery and tests at most one winner per symbol on 40%. The edge command reserves the last 20% and requires --frozen-breakeven on or off before scoring it. | Avoid selecting on the answer. The API cannot promote an arbitrary symbol list. Tests alter holdout outcomes and check ranking, config hash and snapshot separation. |
+| P0-10 | RiskManager works in base units. Explicit lots convert with the native contract. MT5 checks step, margin, account, rounded prices and native stop loss before submission, then rechecks risk on the fill. | Amount and price thresholds cannot identify units or asset class. Tests cover a 100-unit contract, insufficient margin, excess loss, partial execution and the lot floor. |
+| P0-11 | services/approval.py requires an exact fingerprint of version, instrument, timeframe and runtime configuration. Agent and scanner routes require a matching unused signal. | A profitable result on different parameters cannot authorize an order. Tests mutate each dimension and reject unmatched routing. |
+| P0-12 | Use DRF session CSRF checks, protect login, fetch a masked token for web mutations, reject bypass requests and require risk approval for chat and manual orders. | User input cannot grant risk approval. Test missing tokens, a valid token with a forbidden flag, and independent risk denial. |
+| P0-13 | TradeLog stores a unique intent before the broker call. services/lifecycle.py applies cumulative fills, independent bracket readback and attributable close events. reconcile_orders reads broker state without resubmission. | Submission can time out or partially fill. Tests restart reconciliation, replay duplicate events, verify stops, reject ambiguous closes and isolate account identities. |
+
+### Operating changes
+
+- Apply migration 0010_order_intent before starting updated workers. It adds a nullable unique intent key and expands AISignal.timeframe for multi-timeframe labels. Existing rows have no key. Review legacy positions against their broker records before resuming.
+- Automatic approvals default to empty. Deployment reviewers own TRADEFLOW_APPROVALS in Django settings. Each key binds the exact live configuration. The record must contain the same frozenHash, a report reference, independent and costsVerified flags, a passing walkForward result and qualified holdout statistics. No report automatically grants permission.
+- A screen needs 40 closed trades per assessed sample, observed losses, positive expectancy, profit factor at least 1.25 and drawdown at most 15%. These policy floors extend the previous 40-trade minimum. They do not establish statistical significance. Repeatedly inspecting the same dates invalidates independence. Reserve new dates for each final decision.
+- The trend simulator accepts accountCurrency and an optional instrumentContract with contractSize, tickSize, minLots, maxLots, lotStep and marginRate. Omission uses continuous base units and a notional cap. Linear contracts only. The legacy spot simulator requires matching quote and account denomination.
+- Manual API orders require an Idempotency-Key, CSRF header, stop and target. Reuse the same key for the same intent. The default quantity_unit is units. Only explicit lots use MT5 lot semantics. Open-ended chat selections cannot route without an approved signal.
+- Run python manage.py reconcile_orders from backend after a restart or an ambiguous response. A nonzero exit means review is required. Do not retry an uncertain order. Compare the ticket, account, order, filled quantity, price and active protection at the broker. Recovered MT5 fills stay quarantined until verified. Unresolved states block new entries.
+- A request for a partial MT5 close previously risked closing the entire position. This operation is rejected. Manage partial MT5 exits and Alpaca protection replacements at the broker until those operations can be verified. Alpaca close requests preserve existing protective legs and can be rejected if shares are reserved. Review remaining protection after partial fills.
+- The calendar and scanner tests now supply controlled event, session and policy fixtures so weekends and local policy files cannot change expected results.
+
+### How to extend this record
+
+Append a dated entry with finding ID, observed failure, changed function, decision and alternatives, test name, revision, input fingerprint, result, residual risk and rollout or rollback steps. Keep earlier results intact. Link a new report for every verification round. On rollback pause routing first, retain the intent history and reconcile outstanding positions before changing workers.
