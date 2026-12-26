@@ -104,6 +104,22 @@ class MultiTimeframeService:
                 regime_info=regime_info,
             )
 
+        if mode == "swing" and result["is_aligned"]:
+            from .trend_breakout import confirm_swing_entry, confirmed_breakout
+            reason = confirm_swing_entry(
+                result["suggested_side"], h1_direction, regime_info["features"].get("slope_pips", 0),
+                m15_analysis.get("candles_series") or [], m15_indicators,
+            )
+            latest = (m15_analysis.get("candles_series") or [{}])[-1]
+            result["entry_review"] = {
+                "mt5_bar": latest.get("timestamp") if latest.get("source") == "mt5" else None,
+                "version": "confirmation-v1", "reason": reason,
+                "eligible": reason is None and result["composite_score"] >= 65,
+                "breakout_eligible": result["composite_score"] >= 65 and confirmed_breakout(
+                    result["suggested_side"], h1_direction, regime_info["features"].get("slope_pips", 0),
+                    m15_analysis.get("candles_series") or [],
+                ),
+            }
         result["mode"] = mode
         result["regime"] = regime_info["regime"]
         result["regime_permitted"] = regime_info["permitted"]
@@ -133,6 +149,7 @@ class MultiTimeframeService:
         suggested_side = align["side"]
 
         m15_trigger = m15_analysis.get("trigger_type", "none")
+        m15_rsi = float(m15_indicators.get("rsi", 50.0))
 
         # Hard regime veto on abnormal volatility expansion or non-trending chop (parity with regime.py & backtester)
         if regime_info and regime_info.get("regime") == "volatility_expansion":
@@ -156,9 +173,26 @@ class MultiTimeframeService:
         elif is_aligned and m15_trigger in ("pullback_rejection", "donchian_breakout"):
             # Reward structured pullback-to-value or range-breakout entries over late momentum
             composite_score = min(96.0, composite_score + 6.0)
+        elif is_aligned:
+            # Bare mid-trend momentum (no EMA20/50 pullback rejection and no Donchian-20 breakout):
+            # 1) Hard veto if M15 RSI is already exhausted (>68 long / <32 short) to stop chasing tops/bottoms.
+            # 2) Otherwise cap score at 62.0 (CAUTION) so radar alerts fire, while autonomous execution (>=65) waits for structure.
+            if (suggested_side == "buy" and m15_rsi > 68.0) or (suggested_side == "sell" and m15_rsi < 32.0):
+                is_aligned = False
+                suggested_side = None
+                confluence_quality = "WAITING"
+                composite_score = 54.0
+                rejection_reason = (
+                    f"EXTENSION VETO: M15 RSI ({m15_rsi:.1f}) is overextended without a pullback or breakout trigger. "
+                    "Wait for an EMA20/50 value pullback or fresh Donchian breakout."
+                )
+            else:
+                confluence_quality = "CAUTION"
+                composite_score = min(composite_score, 62.0)
 
         entry_price, sl, tp, rr_ratio = cls._build_execution(
-            norm_sym, disp_sym, is_aligned, suggested_side, m15_indicators, m15_analysis
+            norm_sym, disp_sym, is_aligned, suggested_side, m15_indicators, m15_analysis,
+            h1_indicators=h1_indicators, mode="swing",
         )
 
         return {
@@ -313,6 +347,20 @@ class MultiTimeframeService:
             confluence_quality = "RANGING"
             composite_score = 42.0
 
+        m15_trigger = m15_analysis.get("trigger_type", "none")
+        m15_rsi = float(m15_indicators.get("rsi", 50.0))
+        if is_aligned and m15_trigger not in ("pullback_rejection", "donchian_breakout"):
+            if (intraday_bias == "BULLISH" and m15_rsi > 68.0) or (intraday_bias == "BEARISH" and m15_rsi < 32.0):
+                is_aligned = False
+                confluence_quality = "WAITING"
+                composite_score = 54.0
+                rejection_reason = (
+                    f"EXTENSION VETO: M15 RSI ({m15_rsi:.1f}) is overextended without a pullback or breakout trigger."
+                )
+            else:
+                confluence_quality = "CAUTION"
+                composite_score = min(composite_score, 62.0)
+
         suggested_side = (
             "buy" if (is_aligned and intraday_bias == "BULLISH")
             else "sell" if (is_aligned and intraday_bias == "BEARISH")
@@ -320,7 +368,8 @@ class MultiTimeframeService:
         )
 
         entry_price, sl, tp, rr_ratio = cls._build_execution(
-            norm_sym, disp_sym, is_aligned, suggested_side, m15_indicators, m15_analysis
+            norm_sym, disp_sym, is_aligned, suggested_side, m15_indicators, m15_analysis,
+            h1_indicators=h1_indicators, mode="intraday",
         )
 
         return {
@@ -381,31 +430,15 @@ class MultiTimeframeService:
         norm_sym: str, disp_sym: str,
         is_aligned: bool, suggested_side: str | None,
         m15_indicators: dict, m15_analysis: dict,
+        h1_indicators: dict | None = None,
+        mode: str = "swing",
     ) -> tuple:
-        """Returns (entry_price, stop_loss, take_profit, rr_ratio)."""
+        """Returns (entry_price, stop_loss, take_profit, rr_ratio) anchored to H1 ATR + M15 swing structure."""
         if not (is_aligned and suggested_side):
             return None, None, None, 0.0
 
         from .market_data import get_forex_quote
         quote = get_forex_quote(disp_sym)
-        bid = quote["bid"]
-        ask = quote["ask"]
-
-        is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
-        is_jpy = "JPY" in norm_sym
-        decimals = 2 if (is_crypto and bid >= 10.0) else (4 if is_crypto else (3 if is_jpy else 5))
-
-        atr_raw = m15_indicators.get("atr", 0.0015)
-        min_sl_dist = ask * 0.005 if is_crypto else (0.10 if is_jpy else 0.0010)
-        sl_dist = max(atr_raw * 1.5, min_sl_dist)
-
-        if suggested_side == "buy":
-            entry_price = ask
-            sl = round(entry_price - sl_dist, decimals)
-            tp = round(entry_price + sl_dist * 2.0, decimals)
-        else:
-            entry_price = bid
-            sl = round(entry_price + sl_dist, decimals)
-            tp = round(entry_price - sl_dist * 2.0, decimals)
-
-        return entry_price, sl, tp, 2.0
+        from .trend_breakout import execution_levels
+        return execution_levels(norm_sym, suggested_side, m15_indicators, m15_analysis,
+                                h1_indicators, mode, quote)

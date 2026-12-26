@@ -1,3 +1,4 @@
+from datetime import timedelta
 import logging
 from typing import Any, Optional
 from django.db.models import Q
@@ -5,19 +6,28 @@ from django.utils import timezone
 
 from platform_api.models import RiskRule, TradeLog
 from .alpaca_client import get_alpaca_client
+from .market_data import format_display_symbol
 
 logger = logging.getLogger(__name__)
+
+FX_CORRELATION_CURRENCIES = {"EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF"}
 
 DEFAULT_RULES = {
     "max_risk_pct": 2.0,                   # Maximum 2% risk of total equity per trade (capped at 1% in micro mode)
     "target_risk_pct": 1.0,                # Target 1% risk per trade for dynamic position sizing
     "max_positions": 5,                    # Maximum 5 concurrent open positions (capped at 1 in micro mode)
     "max_usd_directional_positions": 2,    # Maximum 2 correlated same-direction USD positions
+    "max_cross_currency_positions": 1,     # Maximum 1 same-direction exposure per non-USD FX currency (JPY, EUR, GBP, etc.)
+    "max_same_direction_entries_per_day": 1,  # Prevent whip-saw same-direction re-entries on the same symbol within a UTC day
+    "post_sl_cooldown_minutes": 240,       # 4-hour (1 H4 bar) cooldown after a stop-loss exit on the same symbol & side
     "daily_loss_limit_pct": 5.0,           # Stop trading if net realized + unrealized loss exceeds 5% today (capped at 2% in micro mode)
     "daily_profit_target_usd": 0.0,        # Optional daily profit lock in USD (0 = disabled, e.g. 10.0 = $10/day)
     "daily_profit_target_mode": "pause_entries",  # "pause_entries" | "close_all_and_lock"
     "min_rr_ratio": 1.5,                   # Minimum 1.5 reward-to-risk ratio
-    "max_spread_to_sl_pct": 20.0,          # Reject trade if live spread exceeds 20% of stop-loss distance
+    "breakeven_trigger_r": 1.25,           # Unified favorable excursion R-multiple to promote SL to spread-covered breakeven
+    "max_spread_to_sl_pct": 10.0,          # Reject trade if live spread exceeds 10% of stop-loss distance
+    "max_sl_distance_pct_fx": 3.0,         # Reject FX orders if SL is >3% away from entry (catches cross-symbol SL typos)
+    "max_sl_distance_pct_crypto": 8.0,     # Reject Crypto/Metals orders if SL is >8% away from entry
     "require_stop_loss": True,             # Mandatory stop-loss on every order
     "max_position_pct": 10.0,              # Max single-position notional allocation on unleveraged accounts
 }
@@ -30,21 +40,110 @@ class RiskManager:
     """
 
     @staticmethod
-    def get_usd_direction(symbol: str, side: str) -> Optional[str]:
+    def get_currency_exposures(symbol: str, side: str) -> dict[str, str]:
         """
-        Determines whether a trade is net LONG_USD or SHORT_USD so the portfolio
-        cannot accidentally stack 5 identical USD directional bets across pairs.
+        Decomposes a pair into directional base and quote currency exposures
+        (e.g. SELL EUR/JPY -> {'EUR': 'SHORT_EUR', 'JPY': 'LONG_JPY'})
+        so cross pairs cannot silently stack identical JPY/EUR/GBP macro bets.
         """
         clean = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
         for suffix in ("M", "C"):
             if len(clean) > 6 and clean.endswith(suffix):
                 clean = clean[:-1]
         is_buy = side.lower() in ("buy", "long")
-        if len(clean) == 6 and clean.startswith("USD"):
-            return "LONG_USD" if is_buy else "SHORT_USD"
-        if clean.endswith("USD") or clean.endswith("USDT"):
-            return "SHORT_USD" if is_buy else "LONG_USD"
-        return None
+        if len(clean) == 6 and clean.isalpha():
+            base, quote = clean[:3], clean[3:]
+            return {
+                base: f"LONG_{base}" if is_buy else f"SHORT_{base}",
+                quote: f"SHORT_{quote}" if is_buy else f"LONG_{quote}",
+            }
+        if clean.endswith("USDT") and len(clean) > 4:
+            base = clean[:-4]
+            return {
+                base: f"LONG_{base}" if is_buy else f"SHORT_{base}",
+                "USD": "SHORT_USD" if is_buy else "LONG_USD",
+            }
+        if clean.endswith("USD") and len(clean) > 3:
+            base = clean[:-3]
+            return {
+                base: f"LONG_{base}" if is_buy else f"SHORT_{base}",
+                "USD": "SHORT_USD" if is_buy else "LONG_USD",
+            }
+        return {}
+
+    @staticmethod
+    def get_usd_direction(symbol: str, side: str) -> Optional[str]:
+        """
+        Determines whether a trade is net LONG_USD or SHORT_USD so the portfolio
+        cannot accidentally stack 5 identical USD directional bets across pairs.
+        """
+        return RiskManager.get_currency_exposures(symbol, side).get("USD")
+
+    @classmethod
+    def check_reentry_cooldown(
+        cls,
+        symbol: str,
+        side: str,
+        rules: Optional[dict[str, Any]] = None,
+    ) -> tuple[bool, Optional[str]]:
+        """
+        Enforces:
+        1. Post-SL cooldown (default 240 min = 1 H4 bar) after stopping out on the same symbol & side.
+        2. Max same-direction entries per symbol per UTC day (default 1, per PROFIT_SYSTEM.md §4).
+        Returns (is_blocked, reason).
+        """
+        active_rules = rules if rules is not None else cls.get_all_rules()
+        disp_sym = format_display_symbol(symbol)
+        clean_side = "buy" if side.lower() in ("buy", "long") else "sell"
+        now = timezone.now()
+
+        cooldown_mins = int(active_rules.get("post_sl_cooldown_minutes", 240) or 0)
+        if cooldown_mins > 0:
+            cutoff = now - timedelta(minutes=cooldown_mins)
+            recent_sl = (
+                TradeLog.objects.filter(
+                    symbol=disp_sym,
+                    side=clean_side,
+                    exit_reason="sl",
+                )
+                .filter(Q(closed_at__gte=cutoff) | Q(closed_at__isnull=True, updated_at__gte=cutoff))
+                .order_by("-closed_at", "-updated_at")
+                .first()
+            )
+            if recent_sl is not None:
+                ref_time = recent_sl.closed_at or recent_sl.updated_at
+                elapsed_mins = max(0, int((now - ref_time).total_seconds() // 60))
+                remaining_mins = max(1, cooldown_mins - elapsed_mins)
+                return (
+                    True,
+                    (
+                        f"Risk violation: Post-stop-loss cooldown active on {disp_sym} {clean_side.upper()} "
+                        f"({remaining_mins}m remaining after SL exit). Avoid whip-saw revenge re-entries."
+                    ),
+                )
+
+        max_same_dir = int(active_rules.get("max_same_direction_entries_per_day", 1) or 0)
+        if max_same_dir > 0:
+            today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            same_day_count = (
+                TradeLog.objects.filter(
+                    symbol=disp_sym,
+                    side=clean_side,
+                    created_at__gte=today_start,
+                )
+                .exclude(status="cancelled")
+                .count()
+            )
+            if same_day_count >= max_same_dir:
+                return (
+                    True,
+                    (
+                        f"Risk violation: Same-day re-entry limit ({max_same_dir}) reached for "
+                        f"{disp_sym} {clean_side.upper()} today. No repeat same-direction entries on the same day."
+                    ),
+                )
+
+        return False, None
 
     @staticmethod
     def _quote_to_usd_rate(quote_ccy: str) -> float:
@@ -101,6 +200,31 @@ class RiskManager:
         return raw_dist
 
     @classmethod
+    def is_live_strategy_graduated(cls) -> bool:
+        """
+        Checks whether the strategy has passed the 50-trade verified-protection Graduation Gate
+        (>=50 closed verified trades with net PF >= 1.20). Until graduated, live accounts
+        automatically operate under probation ceilings (<=0.5% target risk, <=2 open positions).
+        """
+        closed_trades = list(
+            TradeLog.objects.filter(status="closed", realized_pnl__isnull=False)
+            .exclude(strategy_version="manual/direct")
+        )
+        verified = []
+        for t in closed_trades:
+            audit = t.execution_audit if isinstance(t.execution_audit, dict) else {}
+            prot = audit.get("broker_protection") if isinstance(audit, dict) else {}
+            if isinstance(prot, dict) and prot.get("verified") is True:
+                verified.append(t)
+        if len(verified) < 50:
+            return False
+        pnls = [float(t.realized_pnl or 0.0) - float(t.fee_paid or 0.0) for t in verified]
+        gross_win = sum(p for p in pnls if p > 0)
+        gross_loss = abs(sum(p for p in pnls if p < 0))
+        pf = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+        return sum(pnls) > 0 and pf >= 1.20
+
+    @classmethod
     def calculate_position_size(
         cls,
         symbol: str,
@@ -126,10 +250,16 @@ class RiskManager:
             equity = float(acc.get("equity") or acc.get("cash") or 500.0)
             is_mt5 = acc.get("broker") == "mt5" or acc.get("active_broker") == "mt5"
             is_cent = bool(acc.get("isCentAccount", False))
+            is_live_mode = str(acc.get("mode") or "").lower() == "live"
         except Exception:
             equity = 500.0
             is_mt5 = False
             is_cent = False
+            is_live_mode = False
+
+        if is_live_mode and risk_pct is None and not bool(rules.get("bypass_graduation_gate", False)):
+            if not cls.is_live_strategy_graduated():
+                effective_pct = min(effective_pct, 0.5)
 
         clean_norm = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
         is_crypto = any(c in clean_norm for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")) or current_price > 500
@@ -282,6 +412,28 @@ class RiskManager:
                     "reason": f"Risk violation: Stop-loss ({stop_loss}) must be above current price ({current_price}) for a SELL order.",
                     "suggested_qty": 0.0,
                 }
+            if current_price > 0:
+                clean_check = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
+                is_crypto_or_metal = (
+                    any(c in clean_check for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
+                    or current_price > 500
+                )
+                max_sl_dist_pct = float(
+                    rules.get("max_sl_distance_pct_crypto", 8.0)
+                    if is_crypto_or_metal
+                    else rules.get("max_sl_distance_pct_fx", 3.0)
+                )
+                sl_dist_pct = (abs(current_price - stop_loss) / current_price) * 100.0
+                if max_sl_dist_pct > 0 and sl_dist_pct > max_sl_dist_pct:
+                    return {
+                        "approved": False,
+                        "reason": (
+                            f"Risk violation: Stop-loss distance ({sl_dist_pct:.2f}% from entry) exceeds "
+                            f"maximum sanity cap ({max_sl_dist_pct:.1f}%). Verify stop-loss price belongs to {symbol}."
+                        ),
+                        "suggested_qty": 0.0,
+                        "sl_distance_pct": round(sl_dist_pct, 2),
+                    }
 
         if take_profit is not None:
             if side.lower() == "buy" and take_profit <= current_price:
@@ -290,7 +442,7 @@ class RiskManager:
                 return {"approved": False, "reason": "Risk violation: take-profit must be below current price for a SELL order.", "suggested_qty": 0.0}
 
         # 1B. Spread-to-Stop-Loss Microstructure Filter
-        max_spread_sl_pct = float(rules.get("max_spread_to_sl_pct", 20.0))
+        max_spread_sl_pct = float(rules.get("max_spread_to_sl_pct", 10.0))
         if stop_loss is not None and max_spread_sl_pct > 0:
             sl_dist_raw = abs(current_price - stop_loss)
             if sl_dist_raw > 0:
@@ -345,12 +497,26 @@ class RiskManager:
             leverage = float(acc.get("leverage") or 1.0)
             is_mt5 = acc.get("broker") == "mt5" or acc.get("active_broker") == "mt5"
             is_cent = bool(acc.get("isCentAccount", False))
+            if str(acc.get("mode") or "").lower() == "live" and not bool(rules.get("bypass_graduation_gate", False)):
+                if not cls.is_live_strategy_graduated():
+                    max_risk_pct = min(max_risk_pct, 1.0)
+                    max_positions = min(max_positions, 2)
         except Exception as exc:
             logger.error("Unable to verify broker account equity; rejecting order: %s", exc)
             return {"approved": False, "reason": "Risk violation: broker account information could not be verified. Order rejected.", "suggested_qty": 0.0}
 
-        # 4. Open Positions Count & Correlated USD Exposure Check
+        # 4. Open Positions Count, Correlated USD/Cross-Currency Exposure & Re-Entry Cooldown Check
+        cooldown_blocked, cooldown_reason = cls.check_reentry_cooldown(symbol, side, rules=rules)
+        if cooldown_blocked:
+            return {
+                "approved": False,
+                "reason": cooldown_reason,
+                "suggested_qty": 0.0,
+                "cooldown_active": True,
+            }
+
         max_usd_dir = int(rules.get("max_usd_directional_positions", 2))
+        max_cross_dir = int(rules.get("max_cross_currency_positions", 1))
         positions: list[dict[str, Any]] = []
         try:
             positions = OrderExecutionService.get_open_positions()
@@ -362,8 +528,9 @@ class RiskManager:
                     "reason": f"Risk violation: Maximum open positions ({max_positions}) reached. Currently open: {len(positions)}.",
                     "suggested_qty": 0.0,
                 }
-            # Check correlated USD directional concentration
-            proposed_usd_dir = cls.get_usd_direction(symbol, side)
+            # Check correlated USD & Cross-Currency (JPY/EUR/GBP/AUD/NZD/CAD/CHF) concentration
+            proposed_exposures = cls.get_currency_exposures(symbol, side)
+            proposed_usd_dir = proposed_exposures.get("USD")
             if proposed_usd_dir and clean_sym not in existing_syms:
                 same_dir_positions = [
                     p.get("symbol", "")
@@ -379,6 +546,24 @@ class RiskManager:
                         ),
                         "suggested_qty": 0.0,
                     }
+            if max_cross_dir > 0 and clean_sym not in existing_syms:
+                for ccy, exp_tag in proposed_exposures.items():
+                    if ccy == "USD" or ccy not in FX_CORRELATION_CURRENCIES:
+                        continue
+                    same_ccy_positions = [
+                        p.get("symbol", "")
+                        for p in positions
+                        if cls.get_currency_exposures(p.get("symbol", ""), p.get("side", "buy")).get(ccy) == exp_tag
+                    ]
+                    if len(same_ccy_positions) >= max_cross_dir:
+                        return {
+                            "approved": False,
+                            "reason": (
+                                f"Risk violation: Correlated {ccy} exposure limit ({max_cross_dir} {exp_tag} position(s)) "
+                                f"reached ({', '.join(same_ccy_positions)}). Avoid stacking correlated cross-pair bets."
+                            ),
+                            "suggested_qty": 0.0,
+                        }
         except Exception as exc:
             logger.error("Unable to verify open broker positions; rejecting order: %s", exc)
             return {"approved": False, "reason": "Risk violation: open positions could not be verified. Order rejected.", "suggested_qty": 0.0}

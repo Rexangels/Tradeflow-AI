@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "concurrently -n backend,frontend -c magenta,cyan \".\\.venv\\Scripts\\python.exe backend/manage.py runserver 0.0.0.0:4000\" \"npm run dev --workspace @tradeflow/web\"",
+    "dev": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/launch-tradeflow.ps1",
     "dev:api": ".\\.venv\\Scripts\\python.exe backend/manage.py runserver 0.0.0.0:4000",
     "dev:web": "npm run dev --workspace @tradeflow/web",
     "build": "npm run build --workspace @tradeflow/web",

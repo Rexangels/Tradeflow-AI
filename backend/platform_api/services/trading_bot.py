@@ -11,7 +11,7 @@ from __future__ import annotations
 import io
 import logging
 import threading
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Any, Optional
 
 from django.core.management import call_command
@@ -29,6 +29,8 @@ class TradingBotManager:
     _stop_event = threading.Event()
     _interval_seconds: int = 30
     _scan_interval_minutes: int = 15
+    _is_scanning: bool = False
+    _force_scan_event = threading.Event()
 
     @classmethod
     def is_thread_running(cls) -> bool:
@@ -115,9 +117,47 @@ class TradingBotManager:
             return cls.get_status()
 
     @classmethod
+    def trigger_scan_now(cls) -> dict[str, Any]:
+        """Triggers an immediate scan either via the running bot thread or synchronously."""
+        if cls.is_thread_running():
+            cls._force_scan_event.set()
+            return cls.get_status()
+
+        cfg = cls.get_config()
+        cls._is_scanning = True
+        try:
+            buf = io.StringIO()
+            cmd_kwargs: dict[str, Any] = {"mode": cfg["mode"]}
+            if cfg["auto_trade_enabled"]:
+                cmd_kwargs["auto_trade"] = True
+            call_command("scan_markets", stdout=buf, **cmd_kwargs)
+            lines = [line.strip() for line in buf.getvalue().splitlines() if line.strip()]
+            hb_row = AppSetting.objects.filter(key="trading_loop_heartbeat").first()
+            hb = dict(hb_row.value) if (hb_row and isinstance(hb_row.value, dict)) else {}
+            hb["last_scan_at"] = timezone.now().astimezone(dt_timezone.utc).isoformat()
+            hb["last_scan_output"] = lines[-1] if lines else "Scan completed."
+            hb["scan_error"] = None
+            AppSetting.objects.update_or_create(key="trading_loop_heartbeat", defaults={"value": hb})
+        finally:
+            cls._is_scanning = False
+        return cls.get_status()
+
+    @classmethod
+    def _compute_next_scan_iso(cls, now_utc: datetime) -> str:
+        interval = max(1, int(cls._scan_interval_minutes))
+        # Scans run at minute % interval == 1 (e.g. :01, :16, :31, :46)
+        current_bucket_start = now_utc.replace(second=0, microsecond=0)
+        rem = current_bucket_start.minute % interval
+        if rem == 0:
+            next_dt = current_bucket_start + timedelta(minutes=1)
+        else:
+            next_dt = current_bucket_start + timedelta(minutes=(interval - rem + 1))
+        return next_dt.isoformat()
+    @classmethod
     def stop(cls) -> dict[str, Any]:
         with cls._lock:
             cls._stop_event.set()
+            cls._force_scan_event.set()
             thread = cls._thread
             cls._thread = None
 
@@ -164,7 +204,7 @@ class TradingBotManager:
 
                 be_report: dict[str, Any] = {"checked": 0, "promoted_to_breakeven": []}
                 try:
-                    be_report = TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.5)
+                    be_report = TradeMonitorService.auto_manage_open_positions()
                 except Exception as exc:
                     logger.warning("In-process bot guardian error: %s", exc)
                     be_report = {"checked": 0, "promoted_to_breakeven": [], "error": str(exc)}
@@ -178,14 +218,18 @@ class TradingBotManager:
                     "guardian_error": be_report.get("error"),
                 }
 
-                # 2. Run market scan immediately on first tick, then on each bar close (:01, :16, :31, :46)
+                # 2. Run market scan immediately on first tick, on manual trigger, or on each bar close (:01, :16, :31, :46)
                 bucket = int(now_utc.timestamp() // max(60, cls._scan_interval_minutes * 60))
-                should_scan = last_scan_bucket is None or (
+                manual_scan = cls._force_scan_event.is_set()
+                if manual_scan:
+                    cls._force_scan_event.clear()
+                should_scan = manual_scan or last_scan_bucket is None or (
                     bucket != last_scan_bucket and (now_utc.minute % max(1, cls._scan_interval_minutes)) >= 1
                 )
                 scan_error: Optional[str] = None
                 if should_scan and not cls._stop_event.is_set():
                     buf = io.StringIO()
+                    cls._is_scanning = True
                     try:
                         cmd_kwargs: dict[str, Any] = {"mode": active_mode}
                         if auto_trade:
@@ -198,6 +242,8 @@ class TradingBotManager:
                     except Exception as exc:
                         scan_error = str(exc)
                         logger.error("In-process bot scan_markets failed: %s", exc, exc_info=True)
+                    finally:
+                        cls._is_scanning = False
 
                 if not cls._stop_event.is_set():
                     try:
@@ -224,13 +270,29 @@ class TradingBotManager:
             finally:
                 close_old_connections()
 
-            cls._stop_event.wait(timeout=cls._interval_seconds)
+            # Wake early if either stop or manual scan_now is requested
+            for _ in range(cls._interval_seconds):
+                if cls._stop_event.is_set() or cls._force_scan_event.is_set():
+                    break
+                cls._stop_event.wait(timeout=1.0)
 
     @classmethod
     def get_status(cls) -> dict[str, Any]:
+        import sys
+        from .entry_edge import trial_status
+
         hb_row = AppSetting.objects.filter(key="trading_loop_heartbeat").first()
         hb = hb_row.value if (hb_row and isinstance(hb_row.value, dict)) else {}
         cfg = cls.get_config()
+
+        # Auto-resume in-process bot thread after a backend server restart if it was left running
+        if (
+            "test" not in sys.argv
+            and not cls.is_thread_running()
+            and hb.get("state") == "running"
+            and hb.get("source") == "in_process_bot"
+        ):
+            return cls.start(auto_trade=cfg["auto_trade_enabled"], mode=cfg["mode"])
 
         in_process_alive = cls.is_thread_running()
         seconds_since_tick: Optional[int] = None
@@ -246,16 +308,30 @@ class TradingBotManager:
                 pass
 
         is_alive = in_process_alive or external_alive
+        telemetry_row = AppSetting.objects.filter(key="bot_scan_telemetry").first()
+        scan_telemetry = telemetry_row.value if (telemetry_row and isinstance(telemetry_row.value, dict)) else None
+        log_row = AppSetting.objects.filter(key="bot_activity_log").first()
+        raw_log = log_row.value if (log_row and isinstance(log_row.value, list)) else []
+        activity_log = list(reversed(raw_log[-30:]))
+
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        next_scan_at = cls._compute_next_scan_iso(now_utc) if is_alive else None
+
         return {
+            "edgeTrial": trial_status(now_utc),
             "isAlive": is_alive,
+            "isScanning": cls._is_scanning,
             "managedInProcess": in_process_alive,
             "secondsSinceTick": seconds_since_tick if is_alive else None,
             "autoTradeEnabled": cfg["auto_trade_enabled"],
             "mode": cfg["mode"],
             "lastTickAt": last_tick_raw,
             "lastScanAt": hb.get("last_scan_at"),
+            "nextScanAt": next_scan_at,
             "lastScanOutput": hb.get("last_scan_output") or "",
             "guardian": hb.get("guardian") or {},
             "scanError": hb.get("scan_error"),
+            "scanTelemetry": scan_telemetry,
+            "activityLog": activity_log,
             "commandHint": r".\.venv\Scripts\python.exe backend\manage.py run_trading_loop --auto-trade",
         }

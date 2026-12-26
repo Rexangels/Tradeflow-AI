@@ -17,7 +17,6 @@ import {
 
 import { CandlestickChart } from "../components/CandlestickChart";
 import { MarkdownRenderer } from "../components/ui/MarkdownRenderer";
-import { api } from "../lib/api";
 import { api, type StrategyScreenerResponse } from "../lib/api";
 import { queryClient } from "../lib/query-client";
 import { useWorkspaceStore } from "../stores/workspace-store";

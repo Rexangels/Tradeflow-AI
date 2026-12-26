@@ -255,6 +255,7 @@ class TradeLog(TimeStampedModel):
     followed_plan = models.BooleanField(null=True, blank=True)
     lesson_tag = models.CharField(max_length=16, default="", blank=True)
     human_note = models.CharField(max_length=140, default="", blank=True)
+    execution_audit = models.JSONField(default=dict, blank=True)
 
     def __str__(self):
         return f"{self.side.upper()} {self.symbol} {self.qty} ({self.status})"

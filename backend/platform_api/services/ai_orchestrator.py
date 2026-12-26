@@ -178,7 +178,17 @@ def handle_chat(user, payload: dict[str, Any]) -> dict[str, Any]:
 
     # 3. Generate AI response (using Gemini if configured, or synthesized research brief)
     reply = _generate_reply(thread, user_msg, contexts)
-    ChatMessage.objects.create(thread=thread, role="assistant", content=reply)
+    reply_message = ChatMessage.objects.create(thread=thread, role="assistant", content=reply)
+    if execution_result is None:
+        proposal = _extract_last_proposed_plan(thread)
+        if proposal:
+            reply_message.metadata = {
+                "trade_proposal": {
+                    key: proposal[key]
+                    for key in ("symbol", "side", "stop_loss", "take_profit", "qty")
+                }
+            }
+            reply_message.save(update_fields=["metadata"])
 
     UsageEvent.objects.create(
         owner=user,
@@ -227,8 +237,8 @@ def run_agent_cycle(user, agent: Optional[Agent] = None, symbol: Optional[str] =
     from .session_filter import SessionFilterService
     from .trade_monitor import TradeMonitorService
 
-    # Auto-manage existing open positions (+1R breakeven lock) at start of cycle
-    protection_summary = TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.0)
+    # Auto-manage existing open positions (unified spread-covered breakeven lock) at start of cycle
+    protection_summary = TradeMonitorService.auto_manage_open_positions()
     session_info = SessionFilterService.get_current_session_info()
 
     for sym in symbols_to_scan:
@@ -238,8 +248,10 @@ def run_agent_cycle(user, agent: Optional[Agent] = None, symbol: Optional[str] =
         confidence = mtf["composite_score"] / 100.0
         suggested_side = mtf["suggested_side"]
 
-        # Check news shield
-        is_news_blocked, news_reason, news_event = EconomicCalendarService.is_news_blocked(sym)
+        # Check news shield (fail closed on unverified feed when auto-trading)
+        is_news_blocked, news_reason, news_event = EconomicCalendarService.is_news_blocked(
+            sym, fail_closed_on_unverified=bool(auto_trade)
+        )
 
         reasoning_parts = [
             f"4H Macro: {mtf['macro_bias_4h']}",
@@ -527,53 +539,81 @@ def _get_last_discussed_symbol(thread: Optional[ChatThread]) -> Optional[str]:
 
 def _extract_last_proposed_plan(thread: Optional[ChatThread]) -> dict[str, Any]:
     """
-    Extracts symbol, side, stop_loss, take_profit, and lot size from the most recent
-    assistant or tool message in the thread if the assistant just proposed an actionable setup.
+    Extract a plan only from the latest assistant message and only when its action,
+    symbol, stop, target, and size form one unambiguous proposal.
     """
     if not thread:
         return {}
     try:
-        recent_msgs = list(thread.messages.filter(role__in=["assistant", "tool"]).order_by("-created_at")[:6])
-        for m in recent_msgs:
-            text = m.content or ""
-            side_match = re.search(
-                r"(?:Suggested\s+Side|Side)\s*:\s*\*{0,2}(BUY|SELL|LONG|SHORT)\*{0,2}"
-                r"|\b(?:Execute|initiate)\s+a\s+(BUY|SELL)\s+(?:order|on)",
-                text,
+        proposal_message = thread.messages.filter(role="assistant").order_by("-created_at").first()
+        if not proposal_message:
+            return {}
+        metadata = proposal_message.metadata or {}
+        structured = metadata.get("trade_proposal") if isinstance(metadata, dict) else None
+        if isinstance(structured, dict):
+            required = ("symbol", "side", "stop_loss", "take_profit", "qty")
+            if all(structured.get(key) is not None for key in required):
+                return {
+                    **structured,
+                    "message_id": str(proposal_message.id),
+                    "created_at": proposal_message.created_at.isoformat(),
+                }
+
+        text = proposal_message.content or ""
+        anchor_patterns = (
+            re.compile(
+                r"\b(?:execute|initiate|place|enter)\s+(?:a\s+)?(BUY|SELL)\s+(?:order|trade)\b[^\n]*?\b([A-Z]{3,4}/[A-Z]{3})\b",
                 re.IGNORECASE,
-            )
-            if not side_match:
-                continue
-            raw_side = (side_match.group(1) or side_match.group(2)).upper()
-            side = "buy" if raw_side in ("BUY", "LONG") else "sell"
-            sl_match = re.search(r"(?:Stop[\s-]*Loss(?:\s*\(SL\))?|SL)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
-            tp_match = re.search(r"(?:Take[\s-]*Profit(?:\s*\(TP\))?|TP)\s*:\s*\*{0,2}([\d.]+)\*{0,2}", text, re.IGNORECASE)
-            size_match = re.search(r"(?:(?:Quantity|Size)\s*:\s*\*{0,2})?([\d.]+)\s*lot", text, re.IGNORECASE)
-            # Prefer symbol explicitly paired with the proposed action (e.g. "0.05 lot NZD/USD",
-            # "SELL on NZD/USD", "NZD/USD Institutional Analysis") over unrelated position mentions.
-            sym = None
-            action_sym_patterns = (
-                r"[\d.]+\s*lots?\s+(?:of\s+)?([A-Z]{3,4}/[A-Z]{3})\b",
-                r"\b(?:BUY|SELL|LONG|SHORT)\s+(?:[\d.]+\s*(?:lots?\s+)?)?(?:on\s+|of\s+)?([A-Z]{3,4}/[A-Z]{3})\b",
-                r"\b([A-Z]{3,4}/[A-Z]{3})\s+(?:Institutional\s+Analysis|Intraday\s+(?:BUY|SELL))",
-                r"TOP\s+TRADEABLE\s+SETUP[^:]*:\s*([A-Z]{3,4}/[A-Z]{3})\b",
-            )
-            for pat in action_sym_patterns:
-                m = re.search(pat, text, re.IGNORECASE)
-                if m:
-                    sym = format_display_symbol(m.group(1))
-                    break
-            if not sym:
-                sym = _guess_symbol_from_text(text)
-            return {
-                "symbol": sym,
-                "side": side,
-                "stop_loss": float(sl_match.group(1)) if sl_match else None,
-                "take_profit": float(tp_match.group(1)) if tp_match else None,
-                "qty": float(size_match.group(1)) if size_match else None,
-            }
+            ),
+            re.compile(r"\b([A-Z]{3,4}/[A-Z]{3})\s+(?:Intraday\s+)?(BUY|SELL)\s+Opportunity\b", re.IGNORECASE),
+            re.compile(r"\b([A-Z]{3,4}/[A-Z]{3})\s+Institutional\s+Analysis\s*:\s*(BUY|SELL)\b", re.IGNORECASE),
+        )
+        anchors: list[tuple[int, int, str, str]] = []
+        for pattern_index, pattern in enumerate(anchor_patterns):
+            for match in pattern.finditer(text):
+                if pattern_index == 0:
+                    raw_side, raw_symbol = match.group(1), match.group(2)
+                else:
+                    raw_symbol, raw_side = match.group(1), match.group(2)
+                anchors.append((match.start(), match.end(), format_display_symbol(raw_symbol), raw_side.lower()))
+        if not anchors:
+            return {}
+        anchors.sort(key=lambda item: item[0])
+        symbols = {item[2] for item in anchors}
+        actions = {(item[2], item[3]) for item in anchors}
+        if len(symbols) != 1 or len(actions) != 1:
+            return {}
+
+        start, end, symbol, side = anchors[-1]
+        block_end = len(text)
+        for next_symbol in re.finditer(r"\b[A-Z]{3,4}/[A-Z]{3}\b", text[end:], re.IGNORECASE):
+            if format_display_symbol(next_symbol.group(0)) != symbol:
+                block_end = end + next_symbol.start()
+                break
+        block = text[start:block_end]
+        # Include the immediately following lines for the common heading + detail format,
+        # but never cross into another symbol's proposal.
+        if not re.search(r"(?:Stop[\s-]*Loss(?:\s*\(SL\))?|SL)\s*:\s*[\d.]+", block, re.IGNORECASE):
+            following = text[end:block_end]
+            block = text[start:end] + "\n" + following[:1200]
+
+        sl_match = re.search(r"(?:Stop[\s-]*Loss(?:\s*\(SL\))?|SL)\s*:\s*\*{0,2}([\d.]+)", block, re.IGNORECASE)
+        tp_match = re.search(r"(?:Take[\s-]*Profit(?:\s*\(TP\))?|TP)\s*:\s*\*{0,2}([\d.]+)", block, re.IGNORECASE)
+        size_match = re.search(r"(?:Quantity|Size)\s*:\s*\*{0,2}([\d,.]+)|\b([\d,.]+)\s*lots?\b", block, re.IGNORECASE)
+        if not sl_match or not tp_match or not size_match:
+            return {}
+        qty_value = size_match.group(1) or size_match.group(2)
+        return {
+            "symbol": symbol,
+            "side": side,
+            "stop_loss": float(sl_match.group(1)),
+            "take_profit": float(tp_match.group(1)),
+            "qty": float(qty_value.replace(",", "")),
+            "message_id": str(proposal_message.id),
+            "created_at": proposal_message.created_at.isoformat(),
+        }
     except Exception:
-        pass
+        logger.exception("Could not extract a symbol-bound chat trade proposal")
     return {}
 
 
@@ -650,7 +690,29 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
     # Bare confirmation ("execute", "execute trade", "proceed", "yes, do it", "confirm") after a proposal.
     if re.match(r"^(execute|proceed|confirm|yes|ok|okay|do it|go ahead|place it|take it|execute it|execute now|send it)\b", msg) and not re.search(r"\b(buy|sell|long|short)\b", msg):
         proposed = _extract_last_proposed_plan(chat_thread)
-        last_sym = _guess_symbol_from_text(message) or proposed.get("symbol") or _get_last_discussed_symbol(chat_thread) or "BTC/USD"
+        explicit_symbol = _guess_symbol_from_text(message)
+        if not proposed.get("symbol"):
+            return {
+                "action": "confirm_needs_trade_details",
+                "summary": "No single symbol-specific trade proposal is pending. State the symbol and direction (for example, 'buy BTC/USD') so I can build and validate a fresh plan.",
+            }
+        proposal_time = datetime.fromisoformat(proposed["created_at"])
+        if timezone.is_naive(proposal_time):
+            proposal_time = timezone.make_aware(proposal_time)
+        if (timezone.now() - proposal_time).total_seconds() > 10 * 60:
+            return {
+                "action": "confirm_proposal_expired",
+                "summary": f"No order placed: the {format_display_symbol(proposed['symbol'])} proposal is more than 10 minutes old. Request a fresh plan before confirming.",
+            }
+        if explicit_symbol and format_display_symbol(explicit_symbol) != format_display_symbol(proposed["symbol"]):
+            return {
+                "action": "confirm_symbol_mismatch",
+                "summary": (
+                    f"No order placed: this confirmation names {format_display_symbol(explicit_symbol)}, "
+                    f"but the pending proposal is for {format_display_symbol(proposed['symbol'])}. Request a fresh plan for the intended symbol."
+                ),
+            }
+        last_sym = explicit_symbol or proposed["symbol"]
         disp_sym = format_display_symbol(last_sym)
         from .multi_timeframe import MultiTimeframeService
 
@@ -663,8 +725,15 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
                     mtf = intra_mtf
         except Exception as exc:
             return {"action": "confirm_failed", "summary": f"No order placed: market read failed ({exc})."}
-        side = (mtf.get("suggested_side") or proposed.get("side") or "").lower()
-        if not side or (not mtf.get("is_aligned") and not proposed.get("side")):
+        proposed_matches_symbol = format_display_symbol(proposed.get("symbol", "")) == disp_sym
+        fresh_side = (mtf.get("suggested_side") or "").lower()
+        if fresh_side and proposed_matches_symbol and fresh_side != proposed.get("side"):
+            return {
+                "action": "confirm_plan_changed",
+                "summary": f"No order placed: the latest {disp_sym} analysis now points {fresh_side.upper()}, which differs from the pending {proposed.get('side', '').upper()} proposal. Request a fresh proposal.",
+            }
+        side = (fresh_side or (proposed.get("side") if proposed_matches_symbol else None) or "").lower()
+        if not side or (not mtf.get("is_aligned") and not proposed_matches_symbol):
             return {
                 "action": "confirm_no_setup",
                 "summary": (
@@ -675,8 +744,8 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
             }
         # Prefer fresh live-anchored SL/TP from aligned MTF read so minor price drift since the
         # proposal message never drops the realized R:R below 1.5R; fall back to proposed SL/TP.
-        stop_loss = mtf.get("stop_loss") or proposed.get("stop_loss")
-        take_profit = mtf.get("take_profit") or proposed.get("take_profit")
+        stop_loss = mtf.get("stop_loss") or (proposed.get("stop_loss") if proposed_matches_symbol else None)
+        take_profit = mtf.get("take_profit") or (proposed.get("take_profit") if proposed_matches_symbol else None)
         live_ref_px = mtf.get("entry_price")
         if live_ref_px is None:
             try:
@@ -697,7 +766,7 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
                     float(live_ref_px) + sl_dist * 2.0 if side == "buy" else float(live_ref_px) - sl_dist * 2.0,
                     decimals,
                 )
-        qty = proposed.get("qty") or RiskManager.calculate_position_size(
+        qty = (proposed.get("qty") if proposed_matches_symbol else None) or RiskManager.calculate_position_size(
             symbol=disp_sym,
             side=side,
             current_price=float(live_ref_px or 0.0),
@@ -707,8 +776,20 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
             symbol=disp_sym, side=side, qty=qty,
             stop_loss=stop_loss, take_profit=take_profit,
             agent=agent, ai_reasoning=f"Chat confirmation ('{message}') on {disp_sym}.",
+            execution_audit={"proposal_message_id": proposed.get("message_id"), "proposal_symbol": proposed.get("symbol")},
         )
         if res.get("success"):
+            if res.get("protection_verified") is False:
+                emergency = res.get("emergency_close") or {}
+                close_note = "The broker position was immediately closed." if emergency.get("success") else "Emergency close did not succeed; check the broker terminal immediately."
+                return {
+                    "action": "execute_order_protection_failure",
+                    "summary": (
+                        f"URGENT: {side.upper()} {disp_sym} filled as ticket #{res.get('ticket') or res.get('order_id')}, "
+                        f"but the broker stop/target could not be verified. {close_note}"
+                    ),
+                    "details": res,
+                }
             return {
                 "action": "execute_order",
                 "summary": (
@@ -919,6 +1000,17 @@ def _handle_trade_intents(user, thread: Any, message: str) -> Optional[dict[str,
         vol_label = f"{res.get('volume', qty)} lot" if active_broker == "mt5" else f"{qty} units"
 
         if res.get("success"):
+            if res.get("protection_verified") is False:
+                emergency = res.get("emergency_close") or {}
+                close_note = "The broker position was immediately closed." if emergency.get("success") else "Emergency close did not succeed; check the broker terminal immediately."
+                return {
+                    "action": "execute_order_protection_failure",
+                    "summary": (
+                        f"URGENT: {side.upper()} {disp_sym} filled as ticket #{res.get('ticket') or res.get('order_id')}, "
+                        f"but the broker stop/target could not be verified. {close_note}"
+                    ),
+                    "details": res,
+                }
             order_id = res.get("order_id") or res.get("ticket")
             fill_px = res.get("entry_price")
             return {

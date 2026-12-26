@@ -60,7 +60,7 @@ describe("PaperTradingPage", () => {
     expect(await screen.findByText("Trade Execution")).toBeInTheDocument();
     expect(await screen.findByText("Server-Enforced Risk Guardrails")).toBeInTheDocument();
     expect(await screen.findByText("Trade Performance Benchmark")).toBeInTheDocument();
-    expect(await screen.findByText("No open positions in Alpaca account.")).toBeInTheDocument();
+    expect(await screen.findByText("No open positions in active broker account.")).toBeInTheDocument();
 
     const submittedOrder = fetchMock.mock.calls.some(([input, init]) =>
       String(input).includes("/trading/orders") && init?.method === "POST",

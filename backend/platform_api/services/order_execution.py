@@ -1,5 +1,6 @@
 import logging
 import math
+from datetime import timedelta
 from typing import Any, Optional
 
 from django.conf import settings
@@ -133,6 +134,8 @@ class OrderExecutionService:
         ai_reasoning: str = "",
         bypass_risk: bool = False,
         signal_id: Optional[str] = None,
+        edge_review: Optional[dict] = None,
+        execution_audit: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """
         Executes a real order after validating through RiskManager.
@@ -141,6 +144,9 @@ class OrderExecutionService:
         """
         norm_sym = normalize_symbol(symbol)
         disp_sym = format_display_symbol(symbol)
+        requested_qty = float(qty)
+        if edge_review is not None and cls.get_active_broker() != "mt5":
+            return {"success": False, "error": "Trial requires MT5."}
         strategy_version = "trend-breakout-v1/1.0.0" if signal_id else "manual/direct"
 
         # A demo price must never be allowed to route an order. This applies to
@@ -204,6 +210,7 @@ class OrderExecutionService:
             mt5_overview = mt5_client.get_account_overview()
             is_cent = bool(mt5_overview.get("isCentAccount", False))
             mt5_mode = "mt5_live" if mt5_overview.get("mode") == "live" else "mt5_demo"
+            risk_rules = RiskManager.get_all_rules()
             lot_unit_multiplier = 1000.0 if is_cent else 100000.0
             is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
             if is_crypto:
@@ -215,13 +222,22 @@ class OrderExecutionService:
                 # gateway applies the symbol-specific minimum/step afterwards.
                 vol = math.floor((requested_lots + 1e-12) * 100.0) / 100.0
                 logged_qty = vol * lot_unit_multiplier
-            if vol < 0.01:
+            if vol <= 0:
                 return {
                     "success": False,
                     "broker": "MetaTrader 5",
-                    "error": "Order rejected: calculated volume is below the 0.01-lot minimum. Trade risk must not be increased to meet broker minimums.",
+                    "error": "Order rejected: calculated volume is not positive. Trade risk must not be increased to meet broker minimums.",
                     "risk_assessment": assessment,
                 }
+            if edge_review is not None:
+                import os
+                from .entry_edge import TRIAL, allows_entry
+                account = mt5_client.get_account_overview()
+                if (account.get("mode") != "live" or account.get("currency") != "USC"
+                        or not allows_entry(os.getenv("TRADEFLOW_EDGE_POLICY"), "swing",
+                                            norm_sym, edge_review, timezone.now())):
+                    return {"success": False, "error": "Cent account or entry window not verified."}
+                strategy_version = TRIAL
             mt5_res = mt5_client.execute_order(
                 symbol=disp_sym,
                 side=side,
@@ -229,6 +245,9 @@ class OrderExecutionService:
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 comment=f"TF {agent.name if agent else 'AI'}"[:31],
+                max_risk_pct=float(risk_rules.get("max_risk_pct", 2.0)),
+                require_stop_loss=bool(risk_rules.get("require_stop_loss", True)),
+                min_rr_ratio=float(risk_rules.get("min_rr_ratio", 0.0)),
             )
             if not mt5_res.get("success"):
                 return {
@@ -236,9 +255,32 @@ class OrderExecutionService:
                     "broker": f"MetaTrader 5 ({mt5_overview.get('brokerName', 'Exness')})",
                     "error": mt5_res.get("error", "MT5 execution failed"),
                     "risk_assessment": assessment,
+                    "risk_audit": mt5_res.get("risk_audit"),
                 }
             ticket = mt5_res.get("ticket")
             fill_price = float(mt5_res.get("entry_price") or curr_price)
+            protection_audit = mt5_res.get("protection_audit") or {}
+            emergency_close = protection_audit.get("emergency_close") or {}
+            order_audit = {
+                **(execution_audit or {}),
+                "requested": {
+                    "symbol": disp_sym,
+                    "side": side.lower(),
+                    "requested_quantity": requested_qty,
+                    "risk_approved_quantity": float(qty),
+                    "stop_loss": stop_loss,
+                    "take_profit": take_profit,
+                    "reference_price": float(curr_price),
+                    "bypass_risk": bool(bypass_risk),
+                },
+                "risk_assessment": assessment,
+                "broker_risk": mt5_res.get("risk_audit"),
+                "broker_protection": protection_audit,
+                "broker_symbol": mt5_res.get("symbol"),
+                "broker_volume": float(mt5_res.get("volume") or vol),
+                "broker_ticket": ticket,
+                "broker_result": mt5_res.get("broker_result"),
+            }
             trade_log = TradeLog.objects.create(
                 alpaca_order_id=f"MT5-{ticket}",
                 agent=agent,
@@ -249,7 +291,7 @@ class OrderExecutionService:
                 initial_stop_loss=stop_loss,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
-                status="open",
+                status="closed" if emergency_close.get("success") else "open",
                 ai_reasoning=ai_reasoning or assessment.get("reason", ""),
                 mode=mt5_mode,
                 strategy_version=strategy_version,
@@ -258,7 +300,16 @@ class OrderExecutionService:
                 session=journal.get("session", ""),
                 news_state=journal.get("news_state", ""),
                 spread_pips=journal.get("spread_pips"),
+                execution_audit=order_audit,
             )
+            if emergency_close.get("success"):
+                trade_log.exit_price = emergency_close.get("closed_price")
+                trade_log.realized_pnl = emergency_close.get("profit")
+                trade_log.fee_paid = emergency_close.get("fee_paid")
+                trade_log.pnl_source = emergency_close.get("pnl_source", "protection_failure_close")
+                trade_log.exit_reason = "protection_fail"
+                trade_log.closed_at = timezone.now()
+                trade_log.save(update_fields=["exit_price", "realized_pnl", "fee_paid", "pnl_source", "exit_reason", "closed_at", "updated_at"])
             cls._link_signal(signal_id, trade_log)
             return {
                 "success": True,
@@ -271,9 +322,13 @@ class OrderExecutionService:
                 "side": side,
                 "qty": logged_qty,
                 "entry_price": fill_price,
-                "status": "filled",
+                "status": "closed_after_protection_failure" if emergency_close.get("success") else ("filled" if mt5_res.get("protection_verified") else "filled_protection_unverified"),
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
+                "protection_verified": bool(mt5_res.get("protection_verified")),
+                "warning": mt5_res.get("warning"),
+                "emergency_close": emergency_close or None,
+                "risk_audit": mt5_res.get("risk_audit"),
                 "risk_assessment": assessment,
                 "mt5_response": mt5_res,
             }
@@ -344,6 +399,27 @@ class OrderExecutionService:
             session=journal.get("session", ""),
             news_state=journal.get("news_state", ""),
             spread_pips=journal.get("spread_pips"),
+            execution_audit={
+                **(execution_audit or {}),
+                "requested": {
+                    "symbol": disp_sym,
+                    "side": side.lower(),
+                    "requested_quantity": requested_qty,
+                    "risk_approved_quantity": float(qty),
+                    "stop_loss": stop_loss,
+                    "take_profit": take_profit,
+                    "reference_price": float(curr_price),
+                    "bypass_risk": bool(bypass_risk),
+                },
+                "risk_assessment": assessment,
+                "broker_order_id": order_id,
+                "broker_status": status,
+                "broker_response": {
+                    key: alpaca_response.get(key)
+                    for key in ("symbol", "qty", "side", "type", "status", "filled_avg_price", "filled_qty", "order_class")
+                    if key in alpaca_response
+                },
+            },
         )
         cls._link_signal(signal_id, trade_log)
 
@@ -389,29 +465,52 @@ class OrderExecutionService:
             logger.warning("Journal snapshot failed for %s: %s", disp_sym, exc)
         return snap
 
+    @staticmethod
+    def _journal_close_time(trade, result):
+        # Compare clocks for this ticket only. Broker epochs can encode server wall time.
+        closed = result.get("closed_at")
+        opened = result.get("broker_entry_at")
+        if opened and closed:
+            skew = (opened - trade.created_at).total_seconds()
+            offset = round(skew / 900) * 900
+            if abs(offset) <= 14 * 3600 and abs(skew - offset) <= 120:
+                closed -= timedelta(seconds=offset)
+        now = timezone.now()
+        if not closed or not trade.created_at <= closed <= now:
+            logger.warning("Invalid broker close time for %s, using reconciliation time", trade.id)
+            return now
+        return closed
+
     @classmethod
     def _excursion_for_trade(cls, trade) -> dict:
-        """MFE/MAE in R from entry to now using 1h bars. Best-effort."""
+        """Observed extremes in initial risk units, including entry and exit fills."""
         try:
-            from .market_data import get_candles, normalize_symbol
-
-            ref_sl = trade.initial_stop_loss if trade.initial_stop_loss is not None else trade.stop_loss
-            if not trade.entry_price or not ref_sl:
+            entry = trade.entry_price
+            ref_sl = trade.initial_stop_loss
+            if not entry or not ref_sl or entry == ref_sl:
                 return {}
-            sl_dist = abs(trade.entry_price - ref_sl)
-            if sl_dist <= 0:
-                return {}
-            candles = get_candles(normalize_symbol(trade.symbol), timeframe="1h", limit=500)
-            bars = [c for c in candles if c.get("time", "") >= trade.created_at.isoformat()]
-            if not bars:
-                bars = candles[-24:]
-            if trade.side.lower() == "buy":
-                mfe = max(float(b["high"]) - trade.entry_price for b in bars)
-                mae = min(float(b["low"]) - trade.entry_price for b in bars)
+            direction = 1 if trade.side.lower() in ("buy", "long") else -1
+            risk = abs(entry - ref_sl)
+            moves = [0.0]
+            if trade.exit_price:
+                moves.append(direction * (trade.exit_price - entry) / risk)
+            if trade.mode.startswith("mt5"):
+                # Guardian samples use the broker's executable position price.
+                # Never mix server-clock hourly bars with UTC journal timestamps.
+                moves.extend([trade.mfe_r or 0.0, trade.mae_r or 0.0])
             else:
-                mfe = max(trade.entry_price - float(b["low"]) for b in bars)
-                mae = min(trade.entry_price - float(b["high"]) for b in bars)
-            return {"mfe_r": round(mfe / sl_dist, 2), "mae_r": round(mae / sl_dist, 2)}
+                from django.utils.dateparse import parse_datetime
+                from .market_data import get_candles
+
+                end = trade.closed_at or timezone.now()
+                candles = get_candles(normalize_symbol(trade.symbol), timeframe="1h", limit=500)
+                for candle in candles:
+                    start = parse_datetime(candle.get("time", ""))
+                    if start and timezone.is_aware(start) and trade.created_at <= start and start + timedelta(hours=1) <= end:
+                        moves.extend(direction * (float(candle[k]) - entry) / risk for k in ("high", "low"))
+            if len(moves) == 1:
+                return {}
+            return {"mfe_r": round(max(moves), 4), "mae_r": round(min(moves), 4)}
         except Exception as exc:
             logger.warning("Excursion calc failed for trade %s: %s", getattr(trade, "id", "?"), exc)
             return {}
@@ -444,6 +543,17 @@ class OrderExecutionService:
 
             sig = AISignal.objects.filter(id=signal_id).first()
             if sig:
+                # Keep the decision that generated the order, even if a later
+                # snapshot has changed or defaulted to a different timeframe.
+                info = sig.indicators or {}
+                if info.get("source") == "scan_markets" and "composite_score" in info:
+                    trade_log.votes = {
+                        "mode": info.get("mode"), "side": trade_log.side,
+                        "quality": info.get("confluence_quality"), "score": info["composite_score"],
+                        **{k: info.get(k) for k in ("h1", "m15", "trigger", "rsi", "entry_review")},
+                    }
+                    trade_log.regime = info.get("macro_bias_4h") or trade_log.regime
+                    trade_log.save(update_fields=["votes", "regime"])
                 sig.acted_on = True
                 sig.trade_log = trade_log
                 sig.save(update_fields=["acted_on", "trade_log", "updated_at"])
@@ -636,6 +746,7 @@ class OrderExecutionService:
                 "followed_plan": t.followed_plan,
                 "lesson_tag": t.lesson_tag,
                 "human_note": t.human_note,
+                "execution_audit": t.execution_audit,
             }
             for t in logs
         ]
@@ -643,6 +754,7 @@ class OrderExecutionService:
     @classmethod
     def sync_closed_mt5_trade_logs(cls) -> dict[str, Any]:
         """Reconcile MT5 SL/TP/manual closes that happened outside the app."""
+        from datetime import timedelta
         from . import mt5_client as mt5_adapter
         from .mt5_client import MT5_AVAILABLE, get_mt5_client
 
@@ -652,7 +764,19 @@ class OrderExecutionService:
 
         positions = mt5_adapter.mt5.positions_get()
         if positions is None:
-            return {"connected": True, "synced": 0, "complete": False}
+            # Attempt a single forced IPC reconnect if terminal restarted
+            if client.connect(force=True).get("success"):
+                positions = mt5_adapter.mt5.positions_get()
+        if positions is None:
+            return {"connected": False, "synced": 0, "complete": False}
+
+        overview = client.get_account_overview()
+        active_mt5_mode = (
+            "mt5_live"
+            if overview.get("mode") == "live"
+            else ("mt5_demo" if overview.get("mode") == "demo" else None)
+        )
+
         open_tickets = {
             int(position_id)
             for position in positions
@@ -660,28 +784,49 @@ class OrderExecutionService:
             if position_id is not None
         }
         synced = 0
+        archived_orphans = 0
+        stale_cutoff = timezone.now() - timedelta(hours=24)
+
         for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"), status="open"):
             try:
                 ticket = int((trade.alpaca_order_id or "").removeprefix("MT5-"))
             except (TypeError, ValueError):
-                continue
-            if ticket in open_tickets:
-                continue
-            result = client.get_closed_position_summary(ticket)
-            if not result:
-                continue
-            trade.status = "closed"
-            trade.exit_price = result["closed_price"]
-            trade.realized_pnl = result["profit"]
-            trade.fee_paid = result["fee_paid"]
-            trade.pnl_source = result["pnl_source"]
-            trade.exit_reason = result["exit_reason"]
-            trade.closed_at = result["closed_at"]
-            exc = cls._excursion_for_trade(trade)
-            if exc:
-                trade.mfe_r = exc.get("mfe_r")
-                trade.mae_r = exc.get("mae_r")
-            trade.save()
-            synced += 1
+                ticket = None
 
-        return {"connected": True, "synced": synced, "complete": True}
+            if ticket is not None and ticket in open_tickets and (active_mt5_mode is None or trade.mode == active_mt5_mode):
+                continue
+
+            result = client.get_closed_position_summary(ticket) if (
+                ticket is not None and (active_mt5_mode is None or trade.mode == active_mt5_mode)
+            ) else None
+            if result:
+                trade.status = "closed"
+                trade.exit_price = result["closed_price"]
+                trade.realized_pnl = result["profit"]
+                trade.fee_paid = result["fee_paid"]
+                trade.pnl_source = result["pnl_source"]
+                trade.exit_reason = result["exit_reason"]
+                trade.closed_at = cls._journal_close_time(trade, result)
+                exc = cls._excursion_for_trade(trade)
+                if exc:
+                    trade.mfe_r = exc.get("mfe_r")
+                    trade.mae_r = exc.get("mae_r")
+                trade.save()
+                synced += 1
+                continue
+
+            # Archive cross-account-mode or >24h-old orphaned rows that are confirmed absent
+            # from open MT5 positions and unavailable in current account deal history.
+            is_cross_mode_orphan = active_mt5_mode is not None and trade.mode != active_mt5_mode and trade.created_at < stale_cutoff
+            is_stale_missing_ticket = active_mt5_mode is not None and trade.mode == active_mt5_mode and trade.created_at < stale_cutoff
+            if is_cross_mode_orphan or is_stale_missing_ticket:
+                trade.status = "closed"
+                trade.pnl_source = "unverified_orphan"
+                trade.exit_reason = trade.exit_reason or "broker-close"
+                trade.closed_at = trade.closed_at or trade.updated_at or timezone.now()
+                if not trade.human_note:
+                    trade.human_note = "Archived stale MT5 ticket absent from open positions and current account history."[:140]
+                trade.save()
+                archived_orphans += 1
+
+        return {"connected": True, "synced": synced, "archived_orphans": archived_orphans, "complete": True}

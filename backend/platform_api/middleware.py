@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.http import HttpResponse
 
@@ -12,7 +14,17 @@ class SimpleCorsMiddleware:
         else:
             response = self.get_response(request)
         origin = request.headers.get("Origin")
-        if origin and origin in settings.CORS_ALLOWED_ORIGINS:
+        parsed_origin = urlparse(origin or "")
+        try:
+            origin_port = parsed_origin.port
+        except ValueError:
+            origin_port = None
+        is_local_desktop_origin = (
+            parsed_origin.scheme == "http"
+            and parsed_origin.hostname in {"localhost", "127.0.0.1"}
+            and origin_port is not None
+        )
+        if origin and (origin in settings.CORS_ALLOWED_ORIGINS or is_local_desktop_origin):
             response["Access-Control-Allow-Origin"] = origin
             response["Access-Control-Allow-Credentials"] = "true"
             response["Access-Control-Allow-Headers"] = "Content-Type"

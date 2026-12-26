@@ -5,17 +5,39 @@ from pathlib import Path
 from typing import Any
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
 
 from platform_api.defaults import DEFAULT_AGENT
+from platform_api.models import Agent, BacktestRun, BacktestTrade, MarketDataSnapshot
 from platform_api.services.backtests import run_backtest
 from platform_api.services.market_data import get_candles
+from platform_api.services.market_data_snapshots import create_market_data_snapshot
 
 
-def _classify_edge(trades: int, pf: float, ret_pct: float, max_dd_pct: float) -> str:
-    if trades >= 40 and pf >= 1.25 and ret_pct > 0 and max_dd_pct <= 15.0:
+def _classify_edge(
+    trades: int,
+    pf: float,
+    ret_pct: float,
+    max_dd_pct: float,
+    walk_forward: dict[str, Any],
+    *,
+    provenance_ok: bool = True,
+    costs_complete: bool = True,
+) -> str:
+    wf_ok = (
+        walk_forward.get("available")
+        and int(walk_forward.get("windowCount") or 0) >= 3
+        and float(walk_forward.get("averageTestReturnPct") or 0) > 0
+        and float(walk_forward.get("averageTestExcessReturnPct") or 0) > 0
+        and float(walk_forward.get("profitableWindowPct") or 0) >= 50
+        and float(walk_forward.get("benchmarkBeatRatePct") or 0) >= 60
+    )
+    if (provenance_ok and costs_complete and trades >= 40 and pf >= 1.25
+            and ret_pct > 0 and max_dd_pct <= 15.0 and wf_ok):
         return "PASS"
-    if trades >= 10 and pf >= 1.05 and ret_pct > 0:
+    if (provenance_ok and costs_complete and trades >= 10 and pf >= 1.05
+            and ret_pct > 0 and max_dd_pct <= 20 and wf_ok):
         return "MARGINAL"
     return "KILL"
 
@@ -50,6 +72,18 @@ class Command(BaseCommand):
             help="Starting simulation balance in USD.",
         )
         parser.add_argument(
+            "--spread-pips",
+            type=float,
+            default=None,
+            help="Explicit FX spread in pips. Required for FX results to qualify for PASS/MARGINAL.",
+        )
+        parser.add_argument(
+            "--fee-rate",
+            type=float,
+            default=None,
+            help="Explicit round-trip fee rate as the engine's per-side notional fraction; required for FX promotion eligibility.",
+        )
+        parser.add_argument(
             "--output",
             default="",
             help="Optional markdown output path (defaults to docs/edge_audit_latest.md).",
@@ -76,6 +110,22 @@ class Command(BaseCommand):
         rows: list[dict[str, Any]] = []
         errors: list[str] = []
 
+        User = get_user_model()
+        owner = User.objects.filter(is_superuser=True).order_by("id").first() or User.objects.order_by("id").first()
+        if owner is None:
+            raise RuntimeError("Create an application user before saving research snapshots.")
+        research_agent, _ = Agent.objects.get_or_create(
+            owner=owner,
+            name="Quant Research Audit",
+            defaults={
+                "type": DEFAULT_AGENT.get("type", "template"),
+                "reward_style": DEFAULT_AGENT.get("rewardStyle", "balanced"),
+                "risk_tolerance": DEFAULT_AGENT.get("riskTolerance", 0.4),
+                "holding_behavior": DEFAULT_AGENT.get("holdingBehavior", "swing"),
+                "strategies": agent["strategies"],
+            },
+        )
+
         self.stdout.write(
             f"Auditing trend-breakout-v1 across {len(symbols)} symbols x {len(timeframes)} timeframes ({bars} bars)..."
         )
@@ -88,8 +138,43 @@ class Command(BaseCommand):
                     errors.append(f"{sym} {tf}: candle fetch failed ({exc})")
                     continue
 
+                source = str(candles[0].get("source", "unknown")) if candles else "unknown"
+                used_cached_snapshot = False
+                if source in {"unknown", "mixed", "synthetic_demo"}:
+                    normalized = sym.replace("/", "").replace("_", "").replace("-", "").upper()
+                    cached_snapshot = MarketDataSnapshot.objects.filter(
+                        owner=owner,
+                        symbol=normalized,
+                        timeframe=tf,
+                        source__in=["mt5", "alpaca", "yfinance", "provider"],
+                    ).order_by("-retrieved_at").first()
+                    if cached_snapshot is not None and len(cached_snapshot.candles) >= 120:
+                        candles = cached_snapshot.candles
+                        source = cached_snapshot.source
+                        snapshot = cached_snapshot
+                        used_cached_snapshot = True
+                    else:
+                        errors.append(f"{sym} {tf}: no real candle source available; synthetic/unknown bars skipped")
+                        continue
+
                 if len(candles) < 120:
                     errors.append(f"{sym} {tf}: only {len(candles)} candles available (need >= 120)")
+                    continue
+
+                is_fx = all(ch.isalpha() or ch == "/" for ch in sym) and len(sym.replace("/", "")) == 6
+                is_crypto = any(asset in sym.upper().replace("/", "") for asset in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
+                fee_rate = options["fee_rate"] if options["fee_rate"] is not None else (0.001 if is_crypto else 0.0)
+                costs_complete = not is_fx or (
+                    options["spread_pips"] is not None and options["fee_rate"] is not None
+                )
+                # Content addressing reuses the same snapshot when candles are unchanged.
+                try:
+                    snapshot = create_market_data_snapshot(
+                        owner, sym, tf, candles,
+                        metadata={"retrievedBy": "audit_strategy_edge", "requestedBars": bars},
+                    )
+                except Exception as exc:
+                    errors.append(f"{sym} {tf}: snapshot save failed ({exc})")
                     continue
 
                 for be_flag in (True, False):
@@ -104,6 +189,8 @@ class Command(BaseCommand):
                                     "riskPct": 0.01,
                                     "breakevenAt1R": be_flag,
                                     "sessionFilter": "all",
+                                    "spreadPips": options["spread_pips"] if is_fx else None,
+                                    "feeRate": fee_rate,
                                 },
                             },
                             candles,
@@ -120,7 +207,45 @@ class Command(BaseCommand):
                     ret_pct = float(m.get("totalReturnPct") or 0.0)
                     max_dd = float(m.get("maxDrawdownPct") or 0.0)
                     wf_verdict = str(wf.get("verdict") or "n/a")
-                    verdict = _classify_edge(trades, pf, ret_pct, max_dd)
+                    provenance_ok = source not in {"unknown", "mixed", "synthetic"}
+                    verdict = _classify_edge(
+                        trades, pf, ret_pct, max_dd, wf,
+                        provenance_ok=provenance_ok,
+                        costs_complete=costs_complete,
+                    )
+
+                    run_settings = dict(res.get("settings") or {})
+                    run_settings.update({
+                        "strategyVersion": (res.get("validation") or {}).get("strategyVersion"),
+                        "breakevenAt1R": be_flag,
+                        "requestedBars": bars,
+                        "costsComplete": costs_complete,
+                    })
+                    run = BacktestRun.objects.create(
+                        owner=owner,
+                        agent=research_agent,
+                        symbol=sym,
+                        timeframe=tf,
+                        settings=run_settings,
+                        metrics=m,
+                        validation={**(res.get("validation") or {}), "walkForward": wf,
+                                    "auditVerdict": verdict, "snapshotSha256": snapshot.content_sha256},
+                        equity_curve=res.get("equityCurve") or [],
+                        snapshot=snapshot,
+                    )
+                    BacktestTrade.objects.bulk_create([
+                        BacktestTrade(
+                            backtest_run=run,
+                            type=str(t.get("type", "unknown"))[:10],
+                            price=float(t.get("price") or 0),
+                            executed_at=datetime.fromisoformat(str(t["time"]).replace("Z", "+00:00")),
+                            quantity=float(t.get("quantity") or 0),
+                            notional=float(t.get("notional") or 0),
+                            fee_paid=float(t.get("feePaid") or 0),
+                            profit=float(t["profit"]) if t.get("profit") is not None else None,
+                            reason=str(t.get("reason", ""))[:160],
+                        ) for t in (res.get("trades") or [])
+                    ])
 
                     rows.append({
                         "symbol": sym,
@@ -133,6 +258,20 @@ class Command(BaseCommand):
                         "ret_pct": ret_pct,
                         "max_dd": max_dd,
                         "wf_verdict": wf_verdict,
+                        "wf_return": float(wf.get("averageTestReturnPct") or 0),
+                        "wf_excess": float(wf.get("averageTestExcessReturnPct") or 0),
+                        "wf_profitable": float(wf.get("profitableWindowPct") or 0),
+                        "wf_beat": float(wf.get("benchmarkBeatRatePct") or 0),
+                        "wf_windows": int(wf.get("windowCount") or 0),
+                        "source": source,
+                        "data_first": str(candles[0].get("time", ""))[:10],
+                        "data_last": str(candles[-1].get("time", ""))[:10],
+                        "cached": used_cached_snapshot,
+                        "costs_complete": costs_complete,
+                        "spread_assumption": options["spread_pips"] if is_fx else "engine default",
+                        "fee_assumption": fee_rate,
+                        "snapshot": str(snapshot.id),
+                        "run_id": str(run.id),
                         "verdict": verdict,
                     })
 
@@ -170,7 +309,8 @@ class Command(BaseCommand):
             "",
             f"- **Generated:** {now_str}",
             f"- **Requested Bars:** {bars} | **Sim Balance:** ${balance:,.2f} | **Risk/Trade:** 1.0%",
-            "- **Gate 1 PASS Criteria:** Trades ≥ 40, Profit Factor ≥ 1.25, Net Return > 0%, Max DD ≤ 15%",
+            "- **PASS Criteria:** ≥40 trades, PF ≥1.25, return >0%, max DD ≤15%, ≥3 walk-forward windows, positive average test return and excess return, ≥50% profitable windows, ≥60% benchmark-beating windows, known source, and explicit FX spread assumption.",
+            "- **Cost/provenance note:** FX runs cannot qualify for PASS/MARGINAL unless both `--spread-pips` and `--fee-rate` are supplied. A supplied fee is the engine's per-side notional rate. These historical simulations are not evidence of future profitability.",
             "",
             "| Verdict | Symbol | TF | Bars | +1R BE | Trades | Win% | PF | Return% | Max DD% | Walk-Forward |",
             "| :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
@@ -180,6 +320,16 @@ class Command(BaseCommand):
                 f"| **{r['verdict']}** | {r['symbol']} | {r['timeframe']} | {r['bars']} | {r['breakeven']} | "
                 f"{r['trades']} | {r['win_rate']:.1f}% | {r['pf']:.2f} | {r['ret_pct']:+.2f}% | "
                 f"{r['max_dd']:.2f}% | {r['wf_verdict']} |"
+            )
+        if rows:
+            md_lines.extend([
+                "", "## Out-of-sample and provenance details", "",
+                "| Symbol | TF | BE | Data dates | Saved snapshot fallback | WF windows | Avg test return% | Avg excess% | Profitable windows% | Beat benchmark% | Source | Cost assumptions | Snapshot | Run |",
+                "| :--- | :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- | :--- |",
+            ])
+            md_lines.extend(
+                f"| {r['symbol']} | {r['timeframe']} | {r['breakeven']} | {r['data_first']} to {r['data_last']} | {'yes' if r['cached'] else 'no'} | {r['wf_windows']} | {r['wf_return']:+.2f} | {r['wf_excess']:+.2f} | {r['wf_profitable']:.1f} | {r['wf_beat']:.1f} | {r['source']} | spread={r['spread_assumption']}; fee={r['fee_assumption']} | `{r['snapshot']}` | `{r['run_id']}` |"
+                for r in rows
             )
         if errors:
             md_lines.extend(["", "## Skipped / Errors", ""])

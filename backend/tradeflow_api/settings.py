@@ -24,12 +24,45 @@ def load_env_file() -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+def _resolve_sqlite_db_path() -> Path:
+    explicit_path = os.getenv("SQLITE_DB_PATH", "").strip()
+    if explicit_path:
+        target = Path(explicit_path).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+
+    repo_db = BASE_DIR / "db.sqlite3"
+    local_appdata = os.getenv("LOCALAPPDATA", "").strip()
+    # SQLite WAL files (-wal / -shm) suffer transient "disk I/O error" locks inside OneDrive.
+    # Automatically relocate active runtime storage to %LOCALAPPDATA%\TradeFlowAI\db.sqlite3
+    # and perform a one-time atomic SQLite backup from the workspace DB if needed.
+    if os.name == "nt" and local_appdata and "onedrive" in str(BASE_DIR).lower():
+        local_db = Path(local_appdata) / "TradeFlowAI" / "db.sqlite3"
+        local_db.parent.mkdir(parents=True, exist_ok=True)
+        if repo_db.exists() and not local_db.exists():
+            import shutil
+            import sqlite3
+
+            try:
+                src_conn = sqlite3.connect(str(repo_db))
+                dst_conn = sqlite3.connect(str(local_db))
+                with dst_conn:
+                    src_conn.backup(dst_conn)
+                dst_conn.close()
+                src_conn.close()
+            except Exception:
+                shutil.copy2(repo_db, local_db)
+        return local_db
+
+    return repo_db
+
+
 def build_database_config():
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         return {
             "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
+            "NAME": _resolve_sqlite_db_path(),
             "OPTIONS": {
                 "timeout": 20,
             },
@@ -132,11 +165,10 @@ CORS_ALLOWED_ORIGINS = list(
             origin.strip()
             for origin in os.getenv(
                 "DJANGO_CORS_ALLOWED_ORIGINS",
-                "http://localhost:3000,http://127.0.0.1:3000",
+                "",
             ).split(",")
             if origin.strip()
         ]
-        + ["http://localhost:3000", "http://127.0.0.1:3000"]
     )
 )
 SESSION_COOKIE_HTTPONLY = True

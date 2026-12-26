@@ -1,10 +1,19 @@
-$ErrorActionPreference = "SilentlyContinue"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$ProcessFile = Join-Path $RepoRoot ".tmp\launcher\processes.json"
 
-foreach ($port in @(3000, 4000)) {
-    $conns = Get-NetTCPConnection -LocalPort $port -State Listen
-    foreach ($conn in $conns) {
-        if ($conn.OwningProcess -gt 0) {
-            Stop-Process -Id $conn.OwningProcess -Force
+if (-not (Test-Path $ProcessFile)) { exit 0 }
+
+try {
+    $processes = Get-Content $ProcessFile -Raw | ConvertFrom-Json
+    foreach ($entry in @(
+        @{ Id = $processes.frontendPid; Started = $processes.frontendStartTimeUtc },
+        @{ Id = $processes.backendPid; Started = $processes.backendStartTimeUtc }
+    )) {
+        $process = if ($entry.Id) { Get-Process -Id $entry.Id -ErrorAction SilentlyContinue }
+        if ($process -and $entry.Started -and $process.StartTime.ToUniversalTime().ToString("o") -eq $entry.Started) {
+            & taskkill.exe /PID $entry.Id /T /F | Out-Null
         }
     }
+} finally {
+    Remove-Item -LiteralPath $ProcessFile -Force -ErrorAction SilentlyContinue
 }

@@ -15,11 +15,45 @@ class TradeMonitorService:
     """
     Monitors and manages open positions with automated protections:
     - Trailing stop-loss orders (Alpaca native trailing_stop)
-    - Break-even protection (moves stop to entry + buffer)
+    - Break-even protection (moves stop to entry + spread-covered pip buffer)
     - Take-profit limit orders
     - Partial profit taking (25%, 50%)
     - AI-assisted risk diagnosis & dynamic trailing adjustments
     """
+
+    @classmethod
+    def compute_breakeven_stop(
+        cls,
+        symbol: str,
+        side: str,
+        avg_entry: float,
+        decimals: int,
+        is_crypto: bool = False,
+        is_jpy: bool = False,
+    ) -> float:
+        """
+        Computes a spread-aware breakeven stop-loss (entry +/- [live_spread + 1.0 pip])
+        instead of a hardcoded 0.05% of price (which pushed GBP/USD BE 6.4 pips deep and
+        GBP/JPY BE 10.4 pips deep, prematurely choking +1.7R winners).
+        """
+        is_long = side.lower() in ("buy", "long")
+        if is_crypto:
+            return round(avg_entry * (1.0008 if is_long else 0.9992), decimals)
+
+        pip_size = 0.01 if is_jpy else 0.0001
+        spread_pips = 1.2
+        try:
+            from .market_data import get_forex_quote
+
+            q = get_forex_quote(format_display_symbol(symbol))
+            raw_sp = q.get("spread_pips")
+            if raw_sp is not None and float(raw_sp) > 0:
+                spread_pips = min(4.0, max(0.5, float(raw_sp)))
+        except Exception:
+            pass
+
+        buffer = (spread_pips + 1.0) * pip_size
+        return round((avg_entry + buffer) if is_long else (avg_entry - buffer), decimals)
 
     @classmethod
     def get_position_details(cls, symbol: str) -> dict[str, Any]:
@@ -62,7 +96,9 @@ class TradeMonitorService:
                 is_jpy = "JPY" in clean_key
                 decimals = 2 if (is_crypto and current_px >= 10.0) else (4 if is_crypto else (3 if is_jpy else 5))
 
-                breakeven_price = round(avg_entry * (1.0005 if side in ("buy", "long") else 0.9995), decimals)
+                breakeven_price = cls.compute_breakeven_stop(
+                    disp_sym, side, avg_entry, decimals, is_crypto=is_crypto, is_jpy=is_jpy
+                )
                 is_protected = bool(sl)
 
                 trailing_presets = {
@@ -238,6 +274,8 @@ class TradeMonitorService:
         trail_percent: Optional[float] = None,
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
+        *,
+        mt5_ticket: Optional[int] = None,
     ) -> dict[str, Any]:
         """
         Cancels any existing stop/trailing orders on the position and applies the new protection.
@@ -253,6 +291,8 @@ class TradeMonitorService:
             mt5_positions = mt5_client.get_open_positions()
             matching_mt5 = None
             for p in mt5_positions:
+                if mt5_ticket is not None and str(p.get("ticket")) != str(mt5_ticket):
+                    continue
                 p_sym_clean = normalize_symbol(p.get("symbol", "")).replace("/", "").replace("m", "").replace("c", "").upper()
                 p_raw_clean = p.get("raw_symbol", "").replace("/", "").replace("m", "").replace("c", "").upper()
                 if clean_key in (p_sym_clean, p_raw_clean) or symbol == p.get("symbol") or str(p.get("ticket")) == str(symbol):
@@ -282,15 +322,20 @@ class TradeMonitorService:
                         candidate = round(current_px * (1.0 + (pct / 100.0)), decimals)
                         new_sl = min(candidate, float(existing_sl)) if existing_sl else candidate
                 elif protect_type == "breakeven":
+                    candidate = cls.compute_breakeven_stop(
+                        disp_sym, side, avg_entry, decimals, is_crypto=is_crypto, is_jpy=is_jpy
+                    )
                     if side in ("buy", "long"):
-                        candidate = round(avg_entry * 1.0005, decimals)
                         new_sl = max(candidate, float(existing_sl)) if existing_sl else candidate
                     else:
-                        candidate = round(avg_entry * 0.9995, decimals)
                         new_sl = min(candidate, float(existing_sl)) if existing_sl else candidate
                 elif protect_type in ("stop_loss", "bracket") or stop_loss:
                     new_sl = stop_loss
 
+                if mt5_ticket is not None and new_sl is not None:
+                    new_sl = round(new_sl, decimals)
+                    if existing_sl and (new_sl <= existing_sl if side in ("buy", "long") else new_sl >= existing_sl):
+                        return {"success": False, "error": "Existing stop is already as protective"}
                 res = mt5_client.update_protection(
                     ticket=ticket,
                     stop_loss=new_sl or matching_mt5.get("stop_loss", 0.0),
@@ -310,6 +355,10 @@ class TradeMonitorService:
                     return {"success": False, "error": res.get("error", "MT5 protection update failed")}
         except Exception as exc:
             logger.warning(f"Could not apply MT5 protection for {symbol}: {exc}")
+            if mt5_ticket is not None:
+                return {"success": False, "error": str(exc)}
+        if mt5_ticket is not None:
+            return {"success": False, "error": "MT5 ticket no longer open for this symbol"}
 
         client = get_alpaca_client()
 
@@ -581,12 +630,11 @@ class TradeMonitorService:
         }
 
     @classmethod
-    def auto_manage_open_positions(cls, breakeven_trigger_r: float = 1.5) -> dict[str, Any]:
+    def auto_manage_open_positions(cls, breakeven_trigger_r: Optional[float] = None) -> dict[str, Any]:
         """
         Automated in-flight position guardian:
-        Checks all open positions and promotes Stop-Loss to Zero-Risk Breakeven
-        once unrealized favorable excursion reaches +1.5R (or `breakeven_trigger_r`),
-        avoiding early +1.0R pullback wick-outs before +2.0R targets are reached.
+        Checks all open positions and promotes Stop-Loss to Zero-Risk Spread-Covered Breakeven
+        once unrealized favorable excursion reaches the unified `breakeven_trigger_r` (default 1.25R).
         """
         from .order_execution import OrderExecutionService
         from .risk_manager import RiskManager
@@ -599,6 +647,11 @@ class TradeMonitorService:
 
         # Optional Daily Profit Target basket close ("close_all_and_lock" mode)
         rules = RiskManager.get_all_rules()
+        effective_trigger_r = float(
+            breakeven_trigger_r
+            if breakeven_trigger_r is not None
+            else rules.get("breakeven_trigger_r", 1.25)
+        )
         daily_profit_target_usd = float(rules.get("daily_profit_target_usd") or 0.0)
         daily_profit_target_mode = str(rules.get("daily_profit_target_mode") or "pause_entries")
         if daily_profit_target_usd > 0 and daily_profit_target_mode == "close_all_and_lock" and positions:
@@ -647,12 +700,22 @@ class TradeMonitorService:
             if entry_px <= 0 or curr_px <= 0:
                 continue
 
-            # Find open TradeLog to preserve immutable initial_stop_loss for accurate 1R math
-            trade_log = (
-                TradeLog.objects.filter(symbol=disp_sym, status="open")
-                .order_by("-created_at")
-                .first()
-            )
+            # Find open TradeLog (preferring exact broker ticket ID) to preserve immutable initial_stop_loss for accurate 1R math
+            pos_ticket = pos.get("ticket") or pos.get("id")
+            trade_log = None
+            if pos_ticket:
+                trade_log = (
+                    TradeLog.objects.filter(alpaca_order_id=f"MT5-{pos_ticket}", status="open")
+                    .order_by("-created_at")
+                    .first()
+                )
+            target = {"mt5_ticket": pos["ticket"]} if pos.get("ticket") else {}
+            if trade_log is None and not target:
+                trade_log = (
+                    TradeLog.objects.filter(symbol=disp_sym, status="open")
+                    .order_by("-created_at")
+                    .first()
+                )
             current_sl = float(pos_sl) if pos_sl else (float(trade_log.stop_loss) if (trade_log and trade_log.stop_loss) else 0.0)
             initial_sl = (
                 float(trade_log.initial_stop_loss)
@@ -670,18 +733,34 @@ class TradeMonitorService:
             favorable_move = (curr_px - entry_px) if is_long else (entry_px - curr_px)
             current_r = favorable_move / sl_dist
 
+            if target and trade_log and trade_log.initial_stop_loss and pos.get("current_price"):
+                # Sample the broker position, independently of any stop update.
+                sample = round(current_r, 4)
+                if trade_log.mfe_r is None or sample > trade_log.mfe_r or sample < (trade_log.mae_r or 0):
+                    try:
+                        from django.db.models.functions import Coalesce, Greatest, Least
+                        TradeLog.objects.filter(pk=trade_log.pk, status="open").update(
+                            mfe_r=Greatest(Coalesce("mfe_r", 0.0), sample),
+                            mae_r=Least(Coalesce("mae_r", 0.0), sample),
+                        )
+                    except Exception:
+                        logger.exception("Failed to record guardian sample for %s", disp_sym)
+
             # Check if stop-loss is already at or above breakeven
             already_be = (is_long and current_sl >= entry_px) or (not is_long and 0 < current_sl <= entry_px)
-            if already_be:
-                # Optional monotonic trailing ratchet once position exceeds +1.5R
-                if current_r >= max(breakeven_trigger_r + 0.5, 1.5):
+            # A fast move can cross both thresholds between polls. Try the tighter
+            # stop immediately on a matched MT5 ticket, then fall back to breakeven.
+            if already_be or (target and trade_log and trade_log.initial_stop_loss):
+                if current_r >= max(effective_trigger_r + 0.5, 1.6):
                     trail_target = (curr_px - sl_dist * 0.75) if is_long else (curr_px + sl_dist * 0.75)
                     improves_sl = (is_long and trail_target > current_sl) or (not is_long and trail_target < current_sl)
                     if improves_sl:
-                        res = cls.apply_protection(disp_sym, protect_type="stop_loss", stop_loss=trail_target)
-                        if res.get("success") and trade_log:
-                            trade_log.stop_loss = float(trail_target)
-                            trade_log.save(update_fields=["stop_loss", "updated_at"])
+                        res = cls.apply_protection(disp_sym, protect_type="stop_loss", stop_loss=trail_target, **target)
+                        if res.get("success"):
+                            trail_target = (res.get("placed_orders") or [{}])[0].get("stop_price") or trail_target
+                            if trade_log:
+                                trade_log.stop_loss = float(trail_target)
+                                trade_log.save(update_fields=["stop_loss", "updated_at"])
                             promoted.append({
                                 "symbol": disp_sym,
                                 "side": side,
@@ -690,11 +769,15 @@ class TradeMonitorService:
                                 "new_stop_loss": trail_target,
                             })
                             continue
-                skipped.append({"symbol": disp_sym, "reason": "already_at_breakeven"})
-                continue
+                        if already_be:
+                            skipped.append({"symbol": disp_sym, "reason": res.get("error", "trail_failed")})
+                            continue
+                if already_be:
+                    skipped.append({"symbol": disp_sym, "reason": "already_at_breakeven"})
+                    continue
 
-            if current_r >= breakeven_trigger_r:
-                res = cls.apply_protection(disp_sym, protect_type="breakeven")
+            if current_r >= effective_trigger_r:
+                res = cls.apply_protection(disp_sym, protect_type="breakeven", **target)
                 if res.get("success"):
                     new_sl = None
                     placed = res.get("placed_orders") or []
@@ -721,7 +804,7 @@ class TradeMonitorService:
                 skipped.append({
                     "symbol": disp_sym,
                     "current_r": round(current_r, 2),
-                    "reason": f"below_{breakeven_trigger_r}R_threshold",
+                    "reason": f"below_{effective_trigger_r}R_threshold",
                 })
 
         return {

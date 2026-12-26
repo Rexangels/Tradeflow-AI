@@ -182,8 +182,9 @@ def score_single_timeframe(
     ema50_all = _calculate_ema(closes, 50)
     ema200_all = _calculate_ema(closes, min(200, max(2, len(closes) - 1)))
     macd_line, sig_line, hist = _macd(closes)
-    atr_all = _calculate_atr(candles, 14)
-    _, bb_upper_all, bb_lower_all = _bollinger(closes, 20, 2.0)
+    # Only the final ATR and bands are used. Include the preceding close for TR.
+    atr_all = _calculate_atr(candles[-15:], 14)
+    _, bb_upper_all, bb_lower_all = _bollinger(closes[-20:], 20, 2.0)
 
     rsi = _nan_to(rsi_all[-1], 50.0)
     ema20 = ema20_all[-1]
@@ -593,3 +594,87 @@ def compute_votes(
         "donchian": dc,
         "bias": bias,
     }
+
+
+def execution_levels(norm_sym, suggested_side, m15_indicators, m15_analysis, h1_indicators, mode, quote):
+    """Identical quote-based stop and target geometry for scanner and replay."""
+    bid = float(quote["bid"])
+    ask = float(quote["ask"])
+    spread_price = max(0.0, ask - bid)
+
+    is_crypto = any(c in norm_sym for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"))
+    is_jpy = "JPY" in norm_sym
+    decimals = 2 if (is_crypto and bid >= 10.0) else (4 if is_crypto else (3 if is_jpy else 5))
+    pip_size = 1.0 if is_crypto else (0.01 if is_jpy else 0.0001)
+
+    m15_atr = float(m15_indicators.get("atr") or (0.15 if is_jpy else 0.0015))
+    h1_atr = float((h1_indicators or {}).get("atr") or 0.0)
+
+    if mode == "swing":
+        min_sl_dist = ask * 0.008 if is_crypto else (0.25 if is_jpy else 0.0018)
+        vol_sl_dist = max(m15_atr * 2.0, h1_atr * 1.0, min_sl_dist)
+        structure_lookback = 8
+    else:
+        min_sl_dist = ask * 0.005 if is_crypto else (0.18 if is_jpy else 0.0014)
+        vol_sl_dist = max(m15_atr * 1.75, min_sl_dist)
+        structure_lookback = 6
+
+    entry_price = ask if suggested_side == "buy" else bid
+
+    # Anchor beyond recent M15 swing structure + spread cushion (bounded so outlier spikes don't bloat stops)
+    structure_dist = 0.0
+    m15_candles = (m15_analysis or {}).get("candles_series") or []
+    if m15_candles:
+        recent = m15_candles[-structure_lookback:]
+        spread_cushion = max(spread_price * 1.5, 2.0 * pip_size if not is_crypto else ask * 0.001)
+        if suggested_side == "buy":
+            swing_low = min(float(c["low"]) for c in recent)
+            if swing_low < entry_price:
+                structure_dist = (entry_price - swing_low) + spread_cushion
+        else:
+            swing_high = max(float(c["high"]) for c in recent)
+            if swing_high > entry_price:
+                structure_dist = (swing_high - entry_price) + spread_cushion
+        structure_dist = min(structure_dist, vol_sl_dist * 1.8)
+
+    sl_dist = max(vol_sl_dist, structure_dist)
+
+    if suggested_side == "buy":
+        sl = round(entry_price - sl_dist, decimals)
+        tp = round(entry_price + sl_dist * 2.0, decimals)
+    else:
+        sl = round(entry_price + sl_dist, decimals)
+        tp = round(entry_price - sl_dist * 2.0, decimals)
+
+    return entry_price, sl, tp, 2.0
+
+def confirm_swing_entry(side, h1_direction, slope_pips, bars, indicators):
+    """Research filter evaluated on completed bars only. Return first rejection reason."""
+    if not side or len(bars) < 21 or not indicators.get("atr"):
+        return "missing_data"
+    sign = 1 if side == "buy" else -1
+    if h1_direction != ("long" if sign == 1 else "short"):
+        return "neutral_h1"
+    if sign * slope_pips <= 0:
+        return "opposing_h4_slope"
+    close = bars[-1]["close"]
+    ema = indicators["ema20"]
+    if sign * (indicators["rsi"] - 50) > 18 or sign * (close - ema) > 1.5 * indicators["atr"]:
+        return "extended"
+    if sign * (close - bars[-1]["open"]) <= 0 or sign * (close - ema) <= 0:
+        return "weak_close"
+    breakout = donchian_break(bars)["break"] == ("up" if sign == 1 else "down")
+    touched = any(b["low"] <= ema <= b["high"] for b in bars[-3:])
+    if not (breakout or touched):
+        return "no_touch_or_break"
+    return None
+
+
+def confirmed_breakout(side, h1_direction, slope_pips, bars):
+    """Alternative to proximity-based pullbacks, with directional H4 confirmation."""
+    if side not in ("buy", "sell") or len(bars) < 21:
+        return False
+    rising = side == "buy"
+    return (h1_direction == ("long" if rising else "short")
+            and (slope_pips > 0 if rising else slope_pips < 0)
+            and donchian_break(bars)["break"] == ("up" if rising else "down"))

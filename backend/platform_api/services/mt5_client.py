@@ -80,6 +80,12 @@ class MT5Client:
                 "success": False,
                 "error": "MetaTrader5 Python module not installed in current environment.",
             }
+        import sys
+        if "test" in sys.argv and getattr(mt5, "__name__", "") == "MetaTrader5":
+            return {
+                "success": False,
+                "error": "Live MetaTrader5 IPC disabled during automated test runs.",
+            }
 
         now = time.monotonic()
         if not force and not self._connected and self._last_error_result and (now - self._last_failed_at) < 30.0:
@@ -157,13 +163,44 @@ class MT5Client:
             "trade_mode": "demo" if "trial" in account_info.server.lower() or "demo" in account_info.server.lower() else "live",
         }
 
-    def is_connected(self) -> bool:
+    def _ensure_ipc_ready(self) -> bool:
+        """Verify live IPC health with terminal64.exe and transparently re-initialize on terminal restarts."""
         if not MT5_AVAILABLE:
             return False
-        if not self._connected:
-            conn = self.connect()
-            return bool(conn.get("success"))
-        return True
+        if self._connected:
+            term_fn = getattr(mt5, "terminal_info", None)
+            if callable(term_fn):
+                try:
+                    t_info = term_fn()
+                except Exception:
+                    t_info = None
+                if t_info is None or not getattr(t_info, "connected", True):
+                    self._connected = False
+                    shutdown_fn = getattr(mt5, "shutdown", None)
+                    if callable(shutdown_fn):
+                        try:
+                            shutdown_fn()
+                        except Exception:
+                            pass
+                    return bool(self.connect(force=True).get("success"))
+            return True
+        return bool(self.connect().get("success"))
+
+    def _reconnect_once(self) -> bool:
+        """Force a clean MT5 IPC shutdown + re-init when an API call returns None."""
+        self._connected = False
+        if not MT5_AVAILABLE or not callable(getattr(mt5, "initialize", None)):
+            return False
+        shutdown_fn = getattr(mt5, "shutdown", None)
+        if callable(shutdown_fn):
+            try:
+                shutdown_fn()
+            except Exception:
+                pass
+        return bool(self.connect(force=True).get("success"))
+
+    def is_connected(self) -> bool:
+        return self._ensure_ipc_ready()
 
     def get_account_overview(self) -> dict[str, Any]:
         """
@@ -172,13 +209,15 @@ class MT5Client:
         if not MT5_AVAILABLE:
             return self._simulated_account_overview(error="MetaTrader5 package is unavailable.")
 
-        if not self._connected:
-            conn = self.connect()
-            if not conn.get("success"):
-                return self._simulated_account_overview(error=conn.get("error"))
+        if not self._ensure_ipc_ready():
+            err = (self._last_error_result or {}).get("error")
+            return self._simulated_account_overview(error=err)
 
         info = mt5.account_info()
+        if not info and self._reconnect_once():
+            info = mt5.account_info()
         if not info:
+            self._connected = False
             return self._simulated_account_overview(error="Could not query MT5 account info.")
 
         is_cent = "usc" in info.currency.lower() or "cent" in info.currency.lower()
@@ -209,15 +248,20 @@ class MT5Client:
         """
         if not MT5_AVAILABLE:
             raise RuntimeError("MetaTrader5 package is unavailable; open positions cannot be verified.")
-        if not self._connected:
-            connection = self.connect()
-            if not connection.get("success"):
-                raise RuntimeError(f"MT5 is disconnected; open positions cannot be verified: {connection.get('error', 'connection failed')}")
+        if not self._ensure_ipc_ready():
+            err = (self._last_error_result or {}).get("error", "connection failed")
+            raise RuntimeError(f"MT5 is disconnected; open positions cannot be verified: {err}")
         positions = mt5.positions_get()
+        if positions is None and self._reconnect_once():
+            positions = mt5.positions_get()
         if positions is None:
+            self._connected = False
             raise RuntimeError("MT5 positions_get returned no data; open positions cannot be verified.")
         account_info = mt5.account_info()
+        if account_info is None and self._reconnect_once():
+            account_info = mt5.account_info()
         if account_info is None:
+            self._connected = False
             raise RuntimeError("MT5 account currency could not be verified while reading open positions.")
         is_cent = (
             "usc" in str(getattr(account_info, "currency", "")).lower()
@@ -300,6 +344,9 @@ class MT5Client:
         stop_loss: Optional[float] = None,
         take_profit: Optional[float] = None,
         comment: str = "TradeFlow AI",
+        max_risk_pct: float = 2.0,
+        require_stop_loss: bool = True,
+        min_rr_ratio: float = 0.0,
     ) -> dict[str, Any]:
         """
         Routes a market execution order directly to Exness via MT5.
@@ -310,13 +357,12 @@ class MT5Client:
                 "error": "MetaTrader5 package is not available.",
             }
 
-        if not self._connected:
-            conn = self.connect()
-            if not conn.get("success"):
-                return {
-                    "success": False,
-                    "error": f"MT5 terminal connection failed: {conn.get('error')}",
-                }
+        if not self._ensure_ipc_ready():
+            err = (self._last_error_result or {}).get("error")
+            return {
+                "success": False,
+                "error": f"MT5 terminal connection failed: {err}",
+            }
 
         actual_symbol = self._resolve_symbol(symbol)
         if not actual_symbol:
@@ -333,6 +379,26 @@ class MT5Client:
             }
 
         sym_info = mt5.symbol_info(actual_symbol)
+        if not sym_info:
+            return {"success": False, "error": f"MT5 symbol metadata unavailable for '{actual_symbol}'."}
+
+        try:
+            existing_positions = mt5.positions_get(symbol=actual_symbol)
+            if existing_positions is None and self._reconnect_once():
+                existing_positions = mt5.positions_get(symbol=actual_symbol)
+        except Exception as exc:
+            return {"success": False, "error": f"Cannot verify existing {actual_symbol} positions: {exc}"}
+        if existing_positions is None:
+            return {"success": False, "error": f"Cannot verify existing {actual_symbol} positions; order rejected."}
+        if existing_positions:
+            return {
+                "success": False,
+                "error": (
+                    f"An MT5 position already exists for {actual_symbol}. TradeFlow rejects additional same-symbol orders "
+                    "until the existing position is closed, so each position's stop can be verified independently."
+                ),
+            }
+
         filling_mode = mt5.ORDER_FILLING_IOC
         if sym_info and hasattr(sym_info, "filling_mode"):
             if sym_info.filling_mode & 2:
@@ -343,6 +409,8 @@ class MT5Client:
                 filling_mode = mt5.ORDER_FILLING_RETURN
 
         is_buy = side.lower() == "buy"
+        if side.lower() not in {"buy", "sell"}:
+            return {"success": False, "error": f"MT5 order rejected: unsupported side '{side}'."}
         order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
         price = tick.ask if is_buy else tick.bid
 
@@ -365,27 +433,111 @@ class MT5Client:
             "type_filling": filling_mode,
         }
 
-        digits = getattr(sym_info, "digits", 5)
-        point = getattr(sym_info, "point", 0.00001)
+        digits = int(getattr(sym_info, "digits", 5) or 5)
+        point = float(getattr(sym_info, "point", 0.00001) or 0.00001)
+        tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or point)
+        stops_level = float(getattr(sym_info, "trade_stops_level", 0.0) or 0.0) * point
+
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            return {"success": False, "error": f"MT5 returned an invalid quote for '{actual_symbol}'."}
+
+        if require_stop_loss and stop_loss is None:
+            return {"success": False, "error": "MT5 order rejected: a broker-side stop-loss is required."}
+
+        def normalize_level(value: float) -> float:
+            if not math.isfinite(float(value)) or float(value) <= 0:
+                raise ValueError("stop and target prices must be finite and positive")
+            aligned = round(round(float(value) / tick_size) * tick_size, digits) if tick_size > 0 else round(float(value), digits)
+            if aligned <= 0:
+                raise ValueError("price is invalid at this symbol's tick size")
+            return aligned
 
         if stop_loss is not None:
-            sl_val = float(stop_loss)
+            try:
+                sl_val = normalize_level(stop_loss)
+            except ValueError as exc:
+                return {"success": False, "error": f"MT5 order rejected: invalid stop-loss: {exc}."}
             if (is_buy and sl_val >= price) or (not is_buy and sl_val <= price):
                 return {
                     "success": False,
                     "error": f"MT5 order rejected: stop_loss ({sl_val}) is on wrong side of live {side.upper()} price ({price}).",
                 }
+            if stops_level > 0 and abs(float(price) - sl_val) < stops_level:
+                return {"success": False, "error": f"MT5 order rejected: stop-loss is inside the broker minimum distance ({stops_level:g})."}
             request["sl"] = round(sl_val, digits)
 
         if take_profit is not None:
-            tp_val = float(take_profit)
+            try:
+                tp_val = normalize_level(take_profit)
+            except ValueError as exc:
+                return {"success": False, "error": f"MT5 order rejected: invalid take-profit: {exc}."}
             if (is_buy and tp_val <= price) or (not is_buy and tp_val >= price):
                 return {
                     "success": False,
                     "error": f"MT5 order rejected: take_profit ({tp_val}) is on wrong side of live {side.upper()} price ({price}).",
                 }
+            if stops_level > 0 and abs(float(price) - tp_val) < stops_level:
+                return {"success": False, "error": f"MT5 order rejected: take-profit is inside the broker minimum distance ({stops_level:g})."}
             request["tp"] = round(tp_val, digits)
 
+        if stop_loss is not None and take_profit is not None and min_rr_ratio > 0:
+            risk_distance = abs(float(price) - float(request["sl"]))
+            reward_distance = abs(float(request["tp"]) - float(price))
+            rr_ratio = reward_distance / risk_distance if risk_distance > 0 else 0.0
+            if rr_ratio < min_rr_ratio:
+                return {"success": False, "error": f"MT5 order rejected: broker-price reward/risk {rr_ratio:.2f}R is below {min_rr_ratio:.2f}R."}
+
+        account_info = mt5.account_info()
+        if account_info is None or float(getattr(account_info, "equity", 0.0) or 0.0) <= 0:
+            return {"success": False, "error": "MT5 order rejected: current account equity could not be verified."}
+        try:
+            risk_limit_pct = float(max_risk_pct)
+        except (TypeError, ValueError):
+            return {"success": False, "error": "MT5 order rejected: configured maximum risk percentage is invalid."}
+        if not math.isfinite(risk_limit_pct) or risk_limit_pct <= 0:
+            return {"success": False, "error": "MT5 order rejected: configured maximum risk percentage must be positive."}
+        if stop_loss is not None:
+            try:
+                planned_pnl = mt5.order_calc_profit(order_type, actual_symbol, float(final_volume), float(price), float(request["sl"]))
+            except Exception as exc:
+                return {"success": False, "error": f"MT5 order rejected: broker risk calculation failed ({exc})."}
+            if planned_pnl is None or not math.isfinite(float(planned_pnl)):
+                return {"success": False, "error": "MT5 order rejected: broker could not calculate loss at the proposed stop."}
+            risk_amount = abs(float(planned_pnl))
+            max_risk_amount = float(account_info.equity) * risk_limit_pct / 100.0
+            if risk_amount > max_risk_amount + 1e-8:
+                return {
+                    "success": False,
+                    "error": (
+                        f"MT5 order rejected: broker-calculated stop risk is {risk_amount:.2f} {account_info.currency}, "
+                        f"above the {risk_limit_pct:g}% account risk limit ({max_risk_amount:.2f} {account_info.currency})."
+                    ),
+                    "risk_audit": {
+                        "calculation": "mt5.order_calc_profit",
+                        "account_currency": str(account_info.currency),
+                        "risk_amount_account_currency": risk_amount,
+                        "max_risk_account_currency": max_risk_amount,
+                        "max_risk_pct": risk_limit_pct,
+                        "volume": float(final_volume),
+                        "entry_quote": float(price),
+                        "stop_loss": float(request["sl"]),
+                    },
+                }
+            risk_audit = {
+                "calculation": "mt5.order_calc_profit",
+                "account_currency": str(account_info.currency),
+                "risk_amount_account_currency": risk_amount,
+                "max_risk_account_currency": max_risk_amount,
+                "max_risk_pct": risk_limit_pct,
+                "volume": float(final_volume),
+                "entry_quote": float(price),
+                "stop_loss": float(request["sl"]),
+                "symbol": actual_symbol,
+            }
+        else:
+            risk_audit = {"calculation": "not_available", "reason": "stop-loss not supplied"}
+
+        order_started_at = time.time()
         result = mt5.order_send(request)
         if result is None:
             err_code, err_desc = mt5.last_error()
@@ -398,6 +550,115 @@ class MT5Client:
                 "retcode": result.retcode,
             }
 
+        position = None
+        position_lookup_error = None
+        for _ in range(10):
+            try:
+                ticket_positions = mt5.positions_get(ticket=int(result.order)) if result.order else None
+                candidates = list(ticket_positions or [])
+                if not candidates:
+                    symbol_positions = mt5.positions_get(symbol=actual_symbol)
+                    if symbol_positions is None:
+                        position_lookup_error = "MT5 positions_get returned no data after fill."
+                    else:
+                        candidates = [
+                            pos for pos in symbol_positions
+                            if int(getattr(pos, "identifier", 0) or 0) == int(result.order or 0)
+                            or int(getattr(pos, "ticket", 0) or 0) == int(result.order or 0)
+                            or (
+                                getattr(pos, "magic", None) == 100200
+                                and getattr(pos, "comment", "") == comment[:31]
+                                and float(getattr(pos, "time", 0) or 0) >= order_started_at - 2
+                            )
+                        ]
+                if len(candidates) == 1:
+                    position = candidates[0]
+                    break
+                if len(candidates) > 1:
+                    position_lookup_error = "More than one MT5 position matched the new order; protection could not be attributed safely."
+                    break
+            except Exception as exc:
+                position_lookup_error = str(exc)
+            time.sleep(0.1)
+
+        expected_sl = float(request["sl"]) if "sl" in request else None
+        expected_tp = float(request["tp"]) if "tp" in request else None
+        actual_sl = float(getattr(position, "sl", 0.0) or 0.0) if position else None
+        actual_tp = float(getattr(position, "tp", 0.0) or 0.0) if position else None
+        tolerance = max(tick_size, point) + 1e-9
+        actual_entry = float(getattr(position, "price_open", 0.0) or 0.0) if position else None
+        actual_volume = float(getattr(position, "volume", 0.0) or 0.0) if position else None
+        actual_side = "buy" if position is not None and getattr(position, "type", None) == mt5.ORDER_TYPE_BUY else "sell" if position is not None else None
+        actual_symbol_found = str(getattr(position, "symbol", "")) if position else None
+        volume_tolerance = 1e-7
+        protection_verified = bool(
+            position is not None
+            and actual_symbol_found == actual_symbol
+            and actual_side == side.lower()
+            and actual_entry is not None
+            and actual_entry > 0
+            and actual_volume is not None
+            and abs(actual_volume - float(final_volume)) <= volume_tolerance
+        )
+        if expected_sl is not None:
+            protection_verified = protection_verified and actual_sl is not None and actual_sl > 0 and abs(actual_sl - expected_sl) <= tolerance
+            protection_verified = protection_verified and actual_entry is not None and (
+                (actual_side == "buy" and actual_sl < actual_entry)
+                or (actual_side == "sell" and actual_sl > actual_entry)
+            )
+        if expected_tp is not None:
+            protection_verified = protection_verified and actual_tp is not None and actual_tp > 0 and abs(actual_tp - expected_tp) <= tolerance
+            protection_verified = protection_verified and actual_entry is not None and (
+                (actual_side == "buy" and actual_tp > actual_entry)
+                or (actual_side == "sell" and actual_tp < actual_entry)
+            )
+
+        post_fill_risk = None
+        if position is not None and expected_sl is not None and actual_sl and actual_entry and actual_volume:
+            try:
+                actual_pnl_at_stop = mt5.order_calc_profit(
+                    order_type, actual_symbol, actual_volume, actual_entry, actual_sl
+                )
+                if actual_pnl_at_stop is not None and math.isfinite(float(actual_pnl_at_stop)):
+                    post_fill_risk = abs(float(actual_pnl_at_stop))
+                    post_fill_limit = float(account_info.equity) * risk_limit_pct / 100.0
+                    risk_audit["post_fill_risk_account_currency"] = post_fill_risk
+                    risk_audit["post_fill_limit_account_currency"] = post_fill_limit
+                    risk_audit["post_fill_risk_within_limit"] = post_fill_risk <= post_fill_limit + 1e-8
+                    protection_verified = protection_verified and risk_audit["post_fill_risk_within_limit"]
+                else:
+                    protection_verified = False
+            except Exception as exc:
+                protection_verified = False
+                risk_audit["post_fill_risk_error"] = str(exc)
+
+        emergency_close = None
+        if position is not None and not protection_verified:
+            try:
+                emergency_close = self.close_position(int(position.ticket))
+            except Exception as exc:
+                emergency_close = {"success": False, "error": f"Emergency close raised an error: {exc}"}
+        elif position is None and result.order:
+            try:
+                emergency_close = self.close_position(int(result.order))
+            except Exception as exc:
+                emergency_close = {"success": False, "error": f"Emergency close by order ticket raised an error: {exc}"}
+
+        protection_audit = {
+            "verified": protection_verified,
+            "symbol": actual_symbol,
+            "position_ticket": int(position.ticket) if position else None,
+            "broker_entry_price": actual_entry,
+            "broker_volume": actual_volume,
+            "broker_side": actual_side,
+            "requested_stop_loss": expected_sl,
+            "broker_stop_loss": actual_sl,
+            "requested_take_profit": expected_tp,
+            "broker_take_profit": actual_tp,
+            "lookup_error": position_lookup_error,
+            "emergency_close": emergency_close,
+        }
+
         return {
             "success": True,
             "ticket": result.order,
@@ -405,8 +666,19 @@ class MT5Client:
             "side": side.lower(),
             "volume": final_volume,
             "entry_price": result.price,
-            "stop_loss": stop_loss,
-            "take_profit": take_profit,
+            "stop_loss": expected_sl,
+            "take_profit": expected_tp,
+            "risk_audit": risk_audit,
+            "broker_result": {
+                "order": getattr(result, "order", None),
+                "deal": getattr(result, "deal", None),
+                "retcode": getattr(result, "retcode", None),
+                "comment": getattr(result, "comment", None),
+                "price": getattr(result, "price", None),
+            },
+            "protection_audit": protection_audit,
+            "protection_verified": protection_verified,
+            "warning": None if protection_verified else "The order filled but broker-side protection could not be verified; emergency close was attempted when the position was identifiable.",
             "message": f"Exness MT5 order #{result.order} executed at {result.price}",
         }
 
@@ -416,14 +688,18 @@ class MT5Client:
         """
         if not MT5_AVAILABLE:
             return {"success": False, "error": "MetaTrader5 package is not available."}
-        if not self._connected:
-            conn = self.connect()
-            if not conn.get("success"):
-                return {"success": False, "error": f"MT5 terminal connection failed: {conn.get('error')}"}
+        if not self._ensure_ipc_ready():
+            err = (self._last_error_result or {}).get("error")
+            return {"success": False, "error": f"MT5 terminal connection failed: {err}"}
 
         ticket_int = int(ticket)
+        raw_positions = mt5.positions_get()
+        if raw_positions is None and self._reconnect_once():
+            raw_positions = mt5.positions_get()
+        if raw_positions is None:
+            return {"success": False, "error": "MT5 positions_get returned no data while attempting close."}
         position = None
-        for p in mt5.positions_get():
+        for p in raw_positions:
             if p.ticket == ticket_int:
                 position = p
                 break
@@ -537,6 +813,11 @@ class MT5Client:
             exit_reason = "tp"
         else:
             exit_reason = "broker-close"
+        entry_times = [
+            deal.time for deal in deals
+            if getattr(deal, "entry", None) == getattr(mt5, "DEAL_ENTRY_IN", 0)
+            and getattr(deal, "time", None)
+        ]
         close_time = getattr(last_close, "time", None)
         closed_at = datetime.fromtimestamp(close_time, tz=dt_timezone.utc) if close_time else None
         return {
@@ -546,18 +827,24 @@ class MT5Client:
             "pnl_source": "broker_history_net",
             "exit_reason": exit_reason,
             "closed_at": closed_at,
+            "broker_entry_at": datetime.fromtimestamp(min(entry_times), tz=dt_timezone.utc) if entry_times else None,
         }
 
     def update_protection(self, ticket: int | str, stop_loss: float, take_profit: Optional[float] = None) -> dict[str, Any]:
         """
         Updates the broker-side stop-loss and take-profit for an existing position (e.g., Trailing Stop).
         """
-        if not MT5_AVAILABLE or not self._connected:
+        if not MT5_AVAILABLE or not self._ensure_ipc_ready():
             return {"success": False, "error": "MT5 terminal not connected."}
 
         ticket_int = int(ticket)
+        raw_positions = mt5.positions_get()
+        if raw_positions is None and self._reconnect_once():
+            raw_positions = mt5.positions_get()
+        if raw_positions is None:
+            return {"success": False, "error": "MT5 positions_get returned no data while updating protection."}
         position = None
-        for p in mt5.positions_get():
+        for p in raw_positions:
             if p.ticket == ticket_int:
                 position = p
                 break

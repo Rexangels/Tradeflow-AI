@@ -12,6 +12,7 @@ from platform_api.models import Agent, BacktestRun, BacktestTrade
 @override_settings(
     DJANGO_ADMIN_EMAIL="operator@example.com",
     DJANGO_ADMIN_PASSWORD="super-secret-password",
+    GEMINI_API_KEY="",
 )
 class AiChatApiTests(APITestCase):
     def setUp(self):
@@ -42,7 +43,8 @@ class AiChatApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("threadId", response.data)
         self.assertGreaterEqual(len(response.data["messages"]), 3)
-        self.assertIn("currently unavailable", response.data["messages"][1]["content"])
+        tool_contents = "\n".join(m["content"] for m in response.data["messages"])
+        self.assertIn("currently unavailable", tool_contents)
         self.assertIn("backend tool results", response.data["reply"])
 
     @patch("platform_api.services.ai_orchestrator.latest_price", return_value=202.5)

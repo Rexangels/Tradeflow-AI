@@ -22,7 +22,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "../components/ui/MarkdownRenderer";
 import { CandlestickChart } from "../components/CandlestickChart";
 
-import { api } from "../lib/api";
+import { api, type BotScanPairTelemetry } from "../lib/api";
 import { MetricCard } from "../components/ui/metric-card";
 import { OrderFormPanel } from "../components/trading/OrderFormPanel";
 import { PositionsTable } from "../components/trading/PositionsTable";
@@ -71,6 +71,8 @@ export function DashboardPage() {
     return localStorage.getItem("tradeflow_thread_id") ?? undefined;
   });
   const [activeTab, setActiveTab] = useState<"ai-copilot" | "order-desk">("ai-copilot");
+  const [botWatchFilter, setBotWatchFilter] = useState<"all" | "ready" | "waiting" | "blocked">("all");
+  const [showBotLog, setShowBotLog] = useState(false);
   const [selectedTradeSymbol, setSelectedTradeSymbol] = useState<string | null>(null);
   const [selectedTradeSide, setSelectedTradeSide] = useState<"buy" | "sell">("buy");
   const [aiScanStatus, setAiScanStatus] = useState<"idle" | "observing" | "analyzing" | "completed">("idle");
@@ -105,17 +107,19 @@ export function DashboardPage() {
   const botStatusQuery = useQuery({
     queryKey: ["trading-bot-status"],
     queryFn: api.getTradingBotStatus,
-    refetchInterval: 10000,
+    refetchInterval: 5000,
   });
 
   const botConfigMutation = useMutation({
     mutationFn: (payload: {
-      action?: "start" | "stop";
+      action?: "start" | "stop" | "scan_now";
       autoTradeEnabled?: boolean;
       mode?: "swing" | "intraday";
     }) => api.updateTradingBotStatus(payload),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["trading-bot-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["ai-signals"] });
+      void queryClient.invalidateQueries({ queryKey: ["trading-positions"] });
     },
   });
 
@@ -194,6 +198,7 @@ export function DashboardPage() {
 
   const account = accountQuery.data;
   const botStatus = botStatusQuery.data;
+  const trial = botStatus?.edgeTrial;
   const pairs = pairsQuery.data ?? [];
   const positions = positionsQuery.data ?? [];
   const signals = signalsQuery.data ?? [];
@@ -228,7 +233,7 @@ export function DashboardPage() {
               </span>
               <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-300">
                 {account?.broker === "mt5"
-                  ? `Exness Demo ($${(account?.balance ?? 500).toFixed(2)})`
+                  ? `${account?.mode === "live" ? ((account as any)?.isCentAccount ? "MT5 Cent Live" : "MT5 Live") : "Exness Demo"} ($${(account?.balance ?? 0).toFixed(2)})`
                   : account?.mode === "live"
                   ? "Live Real Money"
                   : "Paper Money ($26.9k)"}
@@ -320,6 +325,17 @@ export function DashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* 1-Click Immediate Bot Scan */}
+            <button
+              type="button"
+              disabled={botConfigMutation.isPending || Boolean(botStatus?.isScanning)}
+              onClick={() => botConfigMutation.mutate({ action: "scan_now" })}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-[11px] font-bold text-cyan-300 hover:bg-cyan-500/20 transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${botStatus?.isScanning ? "animate-spin" : ""}`} />
+              {botStatus?.isScanning ? "Scanning..." : "Scan Watchlist Now"}
+            </button>
+
             {/* Mode Switcher: Swing vs Intraday */}
             <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
               {(["swing", "intraday"] as const).map((m) => (
@@ -357,6 +373,265 @@ export function DashboardPage() {
             </button>
           </div>
         </div>
+
+        {trial && botStatus && (
+          <section className="mt-4 rounded-2xl border border-slate-700 bg-slate-950/80 p-4 text-xs text-slate-300">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold text-slate-100">Live cent trial · Swing</h3>
+              <span className="rounded-full bg-slate-800 px-3 py-1 font-medium text-amber-200">
+                {botStatusQuery.isError || !botStatus.isAlive || !botStatus.guardian?.broker_connected
+                  ? "Connection unverified" : !trial.pairs.length ? "Policy unavailable · entries blocked"
+                  : !botStatus.autoTradeEnabled || botStatus.mode !== "swing" ? "Entries paused"
+                  : trial.windowOpen ? "Window open · risk checks apply" : "Outside entry window"}
+              </span>
+            </div>
+            <p className="mt-2">{trial.pairs.join(" · ") || "No eligible pairs"} · 15:00–19:00 MT5 · Broker time {trial.brokerTime ?? "unknown"} · Policy {trial.month}</p>
+            <dl className="my-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[
+                ["Trial positions", trial.open], ["Closed trades", trial.closed],
+                ["Wins / losses / flat", [trial.wins, trial.losses, trial.closed-trial.wins-trial.losses].join(" / ")],
+                ["Realized net USD", trial.closed ? trial.netUsd.toFixed(2) : "—"],
+              ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd className="mt-1 text-lg font-semibold tabular-nums text-white">{value}</dd></div>)}
+            </dl>
+            <p className="text-slate-400">Only new filtered trades count. {trial.pending} pending settlement. Historical gains depended on September. Live performance remains unproven.</p>
+          </section>
+        )}
+
+        {/* LIVE AUTO-BOT TRADE WATCHLIST & DECISION TELEMETRY */}
+        {(botStatus?.isAlive || botStatus?.scanTelemetry) && (
+          <div className="mt-4 rounded-2xl border border-slate-800/90 bg-slate-950/85 p-4 text-xs">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-800/80 pb-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Activity className="h-4 w-4 text-cyan-400" />
+                  <h3 className="font-bold text-slate-100 text-sm">
+                    Auto-Bot Trade Watchlist ({botStatus?.scanTelemetry?.summary?.total ?? pairs.length} Watched Pairs)
+                  </h3>
+                  {botStatus?.scanTelemetry?.session && (
+                    <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-300">
+                      {botStatus.scanTelemetry.session}
+                    </span>
+                  )}
+                  {botStatus?.isScanning && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/15 px-2.5 py-0.5 text-[10px] font-bold text-cyan-300 animate-pulse">
+                      <RefreshCw className="h-2.5 w-2.5 animate-spin" /> Evaluating MTF Confluence...
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  {botStatus?.scanTelemetry?.completedAt
+                    ? `Last scanned ${new Date(botStatus.scanTelemetry.completedAt).toLocaleTimeString()}`
+                    : "Waiting for initial scan"}
+                  {botStatus?.nextScanAt
+                    ? ` · Next M15 close scan at ${new Date(botStatus.nextScanAt).toLocaleTimeString()}`
+                    : ""}
+                  {" · Click any pair below to inspect its live chart & radar"}
+                </p>
+              </div>
+
+              {/* Filter Pills + Activity Log Toggle */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {
+                      id: "all",
+                      label: `All (${botStatus?.scanTelemetry?.summary?.total ?? 0})`,
+                    },
+                    {
+                      id: "ready",
+                      label: `Ready / Almost (${
+                        (botStatus?.scanTelemetry?.summary?.executed ?? 0) +
+                        (botStatus?.scanTelemetry?.summary?.readyOrAligned ?? 0) +
+                        (botStatus?.scanTelemetry?.summary?.almostReady ?? 0)
+                      })`,
+                    },
+                    {
+                      id: "waiting",
+                      label: `Waiting (${botStatus?.scanTelemetry?.summary?.waiting ?? 0})`,
+                    },
+                    {
+                      id: "blocked",
+                      label: `Blocked / Chop (${
+                        (botStatus?.scanTelemetry?.summary?.blocked ?? 0) +
+                        (botStatus?.scanTelemetry?.summary?.rejected ?? 0)
+                      })`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setBotWatchFilter(tab.id)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      botWatchFilter === tab.id
+                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
+                        : "bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setShowBotLog((prev) => !prev)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold border transition-colors ${
+                    showBotLog
+                      ? "bg-indigo-500/20 text-indigo-300 border-indigo-500/40"
+                      : "bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200"
+                  }`}
+                >
+                  Activity Log ({botStatus?.activityLog?.length ?? 0})
+                </button>
+              </div>
+            </div>
+
+            {botStatus?.scanTelemetry?.pairs && botStatus.scanTelemetry.pairs.length > 0 ? (
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-800/80 text-[10px] uppercase tracking-wider text-slate-400">
+                    <tr>
+                      <th className="py-2 pr-3 font-semibold">Pair</th>
+                      <th className="py-2 px-3 font-semibold">Bot Status</th>
+                      <th className="py-2 px-3 font-semibold">4H → 1H → 15M Stack</th>
+                      <th className="py-2 px-3 font-semibold text-right">Score</th>
+                      <th className="py-2 pl-3 font-semibold">Why / Execution Plan</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/50">
+                    {botStatus.scanTelemetry.pairs
+                      .filter((p: BotScanPairTelemetry) => {
+                        if (botWatchFilter === "ready") {
+                          return ["EXECUTED", "SIGNAL_ONLY", "HOLDING_ALIGNED", "ALMOST_READY"].includes(p.status);
+                        }
+                        if (botWatchFilter === "waiting") {
+                          return p.status === "WAITING";
+                        }
+                        if (botWatchFilter === "blocked") {
+                          return ["REJECTED", "BLOCKED_NEWS", "BLOCKED_SESSION", "RANGING", "CONFLICTED", "ERROR"].includes(p.status);
+                        }
+                        return true;
+                      })
+                      .map((item: BotScanPairTelemetry) => {
+                        const isSelected = item.symbol === symbol;
+                        const statusStyles: Record<string, string> = {
+                          EXECUTED: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+                          HOLDING_ALIGNED: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+                          SIGNAL_ONLY: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+                          ALMOST_READY: "border-amber-400/40 bg-amber-400/15 text-amber-300",
+                          WAITING: "border-slate-700 bg-slate-800/80 text-slate-300",
+                          BLOCKED_NEWS: "border-purple-500/40 bg-purple-500/15 text-purple-300",
+                          BLOCKED_SESSION: "border-amber-500/30 bg-amber-500/10 text-amber-200",
+                          REJECTED: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+                          RANGING: "border-slate-700 bg-slate-900 text-slate-400",
+                          CONFLICTED: "border-rose-500/25 bg-rose-950/30 text-rose-300/80",
+                          ERROR: "border-rose-500/50 bg-rose-500/20 text-rose-200",
+                        };
+                        const badgeClass =
+                          statusStyles[item.status] ?? "border-slate-700 bg-slate-800 text-slate-300";
+
+                        return (
+                          <tr
+                            key={item.symbol}
+                            onClick={() => setSymbol(item.symbol)}
+                            className={`cursor-pointer transition-colors ${
+                              isSelected ? "bg-cyan-950/25" : "hover:bg-slate-900/60"
+                            }`}
+                          >
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-100">{item.symbol}</span>
+                                {item.side && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                      item.side === "buy"
+                                        ? "bg-emerald-500/20 text-emerald-300"
+                                        : "bg-rose-500/20 text-rose-300"
+                                    }`}
+                                  >
+                                    {item.side}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
+                              >
+                                {item.status.replace(/_/g, " ")}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[11px] text-slate-300">
+                              <span>4H {item.h4_bias}</span>
+                              <span className="text-slate-600"> · </span>
+                              <span>1H {(item.h1_dir || "neutral").toUpperCase()}</span>
+                              <span className="text-slate-600"> · </span>
+                              <span>15M {(item.m15_dir || "neutral").toUpperCase()}</span>
+                              {item.m15_trigger && item.m15_trigger !== "none" && (
+                                <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-cyan-300">
+                                  {item.m15_trigger}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-200 whitespace-nowrap">
+                              {item.score.toFixed(0)}/100
+                            </td>
+                            <td className="py-2.5 pl-3 text-[11px] text-slate-300">
+                              <p>{item.decision_reason}</p>
+                              {item.entry_price != null && item.stop_loss != null && item.take_profit != null && (
+                                <p className="mt-0.5 font-mono text-[10px] text-cyan-300">
+                                  Entry {item.entry_price} · SL {item.stop_loss} · TP {item.take_profit}
+                                  {item.calculated_qty ? ` · Size ${item.calculated_qty} lot` : ""}
+                                </p>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="mt-3 rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-400">
+                No scan telemetry recorded yet. Click <strong className="text-cyan-300">Scan Watchlist Now</strong> above to evaluate all watched pairs immediately.
+              </div>
+            )}
+
+            {showBotLog && botStatus?.activityLog && botStatus.activityLog.length > 0 && (
+              <div className="mt-3 border-t border-slate-800/80 pt-3">
+                <p className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Recent Auto-Bot Activity Log
+                </p>
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
+                  {botStatus.activityLog.map((entry, idx) => (
+                    <div
+                      key={`${entry.timestamp}-${idx}`}
+                      className="flex flex-wrap items-baseline gap-2 rounded-lg bg-slate-900/70 px-2.5 py-1.5 text-slate-300"
+                    >
+                      <span className="text-[10px] text-slate-500">
+                        {new Date(entry.timestamp).toLocaleTimeString()}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                          entry.level === "success"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : entry.level === "error"
+                            ? "bg-rose-500/20 text-rose-300"
+                            : entry.level === "warning"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-slate-800 text-cyan-300"
+                        }`}
+                      >
+                        {entry.event}
+                      </span>
+                      {entry.symbol && <span className="font-bold text-slate-100">{entry.symbol}</span>}
+                      <span className="font-sans text-slate-300">{entry.message}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Live Step Progress when Scanning */}
         {scanCycleMutation.isPending && (
@@ -663,8 +938,8 @@ export function DashboardPage() {
               </span>
             </div>
 
-            <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
-              {pairs.slice(0, 8).map((pair) => {
+            <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
+              {pairs.map((pair) => {
                 const isSelected = pair.symbol === symbol;
                 const isJpy = pair.symbol.includes("JPY");
                 const decimals = isJpy ? 3 : 5;

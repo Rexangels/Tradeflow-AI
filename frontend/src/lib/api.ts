@@ -212,14 +212,84 @@ export interface TradeBenchmarkResponse {
   byMode: TradeBenchmarkGroup[];
 }
 
+export interface BotScanPairTelemetry {
+  symbol: string;
+  mode: "swing" | "intraday";
+  status:
+    | "EXECUTED"
+    | "REJECTED"
+    | "SIGNAL_ONLY"
+    | "HOLDING_ALIGNED"
+    | "ALMOST_READY"
+    | "BLOCKED_NEWS"
+    | "BLOCKED_SESSION"
+    | "WAITING"
+    | "RANGING"
+    | "CONFLICTED"
+    | "ERROR";
+  decision_reason: string;
+  score: number;
+  quality: string;
+  side: "buy" | "sell" | null;
+  h4_bias: string;
+  h1_dir: string;
+  m15_dir: string;
+  m15_trigger: string | null;
+  regime: string | null;
+  news_blocked: boolean;
+  news_reason: string | null;
+  session_ok: boolean;
+  session_reason: string | null;
+  entry_price: number | null;
+  stop_loss: number | null;
+  take_profit: number | null;
+  calculated_qty: number | null;
+  execution_status: string | null;
+  execution_error: string | null;
+  ticket: string | null;
+  checked_at: string;
+}
+
+export interface BotScanTelemetry {
+  scannedAt: string;
+  completedAt: string;
+  mode: string;
+  autoTrade: boolean;
+  session: string;
+  summary: {
+    total: number;
+    executed: number;
+    rejected: number;
+    readyOrAligned: number;
+    almostReady: number;
+    waiting: number;
+    blocked: number;
+  };
+  pairs: BotScanPairTelemetry[];
+}
+
+export interface BotActivityLogEntry {
+  timestamp: string;
+  level: "info" | "success" | "warning" | "error";
+  symbol: string | null;
+  event: string;
+  message: string;
+}
+
 export interface TradingBotStatus {
+  edgeTrial?: {
+    pairs: string[]; brokerTime: string | null; month: string; windowOpen: boolean;
+    open: number; closed: number; wins: number; losses: number; pending: number; netUsd: number;
+  } | null;
   isAlive: boolean;
+  isScanning?: boolean;
   managedInProcess?: boolean;
   secondsSinceTick: number | null;
   autoTradeEnabled: boolean;
   mode: "swing" | "intraday";
   lastTickAt: string | null;
   lastScanAt: string | null;
+  nextScanAt?: string | null;
   lastScanOutput?: string;
   guardian: {
     synced_closes?: number;
@@ -230,6 +300,8 @@ export interface TradingBotStatus {
     guardian_error?: string | null;
   };
   scanError: string | null;
+  scanTelemetry?: BotScanTelemetry | null;
+  activityLog?: BotActivityLogEntry[];
   commandHint: string;
 }
 
@@ -352,7 +424,7 @@ export const api = {
   getTradingAccount: () => request<TradingAccount>("/trading/account"),
   getTradingBotStatus: () => request<TradingBotStatus>("/trading/bot-status"),
   updateTradingBotStatus: (payload: {
-    action?: "start" | "stop";
+    action?: "start" | "stop" | "scan_now";
     autoTradeEnabled?: boolean;
     mode?: "swing" | "intraday";
   }) =>

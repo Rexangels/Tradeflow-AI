@@ -142,10 +142,80 @@ class CapitalSafetyExecutionTests(TestCase):
         self.assertAlmostEqual(trade.initial_stop_loss, 1.0820, places=4)
 
         # Excursion must divide by initial 30-pip risk (0.0030), not 5-pip breakeven buffer
-        candles = [{"time": (timezone.now() + timedelta(minutes=1)).isoformat(), "open": 1.0850, "high": 1.0910, "low": 1.0840, "close": 1.0900}]
+        trade.created_at = timezone.now() - timedelta(hours=2)
+        candles = [{"time": (trade.created_at + timedelta(minutes=1)).isoformat(), "open": 1.0850, "high": 1.0910, "low": 1.0840, "close": 1.0900}]
         with patch("platform_api.services.market_data.get_candles", return_value=candles):
             exc = OrderExecutionService._excursion_for_trade(trade)
         self.assertAlmostEqual(exc["mfe_r"], 2.0, places=1)
+
+
+    def test_mt5_clock_corrected_from_same_ticket_only(self):
+        opened = timezone.now() - timedelta(hours=4)
+        trade = SimpleNamespace(created_at=opened, id=1)
+        for offset in (0, 2, -3):
+            broker = opened + timedelta(hours=offset)
+            result = {"broker_entry_at": broker - timedelta(seconds=3),
+                      "closed_at": broker + timedelta(minutes=15)}
+            self.assertEqual(OrderExecutionService._journal_close_time(trade, result),
+                             opened + timedelta(minutes=15))
+
+    def test_partial_and_outside_candles_do_not_invent_gains(self):
+        now = timezone.now()
+        trade = SimpleNamespace(mode="paper", symbol="EUR/USD", created_at=now - timedelta(minutes=20),
+                                closed_at=now, side="sell", entry_price=100, exit_price=101,
+                                initial_stop_loss=101)
+        candles = [{"time": (now + timedelta(minutes=m)).isoformat(), "low": 50, "high": 150}
+                   for m in (-120, -10, 10)]
+        with patch("platform_api.services.market_data.get_candles", return_value=candles):
+            self.assertEqual(OrderExecutionService._excursion_for_trade(trade), {"mfe_r": 0, "mae_r": -1})
+
+    def test_short_fast_move_then_reversal_uses_exact_ticket(self):
+        trade = TradeLog.objects.create(
+            agent=self.agent, mode="mt5_live", alpaca_order_id="MT5-22", symbol="GBP/JPY",
+            side="sell", qty=0.01, entry_price=200, initial_stop_loss=201, stop_loss=201, status="open")
+        position = {"ticket": 22, "symbol": "GBP/JPY", "side": "sell", "avg_entry_price": 200,
+                    "current_price": 198.1, "stop_loss": 201, "take_profit": 198}
+        with patch.object(OrderExecutionService, "get_open_positions", return_value=[position]), \
+             patch("platform_api.services.mt5_client.get_mt5_client") as client:
+            broker = client.return_value
+            broker.get_open_positions.return_value = [dict(position, ticket=11), position]
+            broker.update_protection.return_value = {"success": True}
+            TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.25)
+            broker.update_protection.assert_called_once_with(ticket=22, stop_loss=198.85, take_profit=198)
+            position.update(current_price=198.7, stop_loss=198.85)
+            TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.25)
+            self.assertEqual(broker.update_protection.call_count, 1)
+        trade.refresh_from_db()
+        self.assertEqual(trade.mfe_r, 1.9)
+        trade.exit_price = 198.86
+        self.assertEqual(OrderExecutionService._excursion_for_trade(trade), {"mfe_r": 1.9, "mae_r": 0})
+
+    def test_rejected_fast_trail_falls_back_to_breakeven(self):
+        trade = TradeLog.objects.create(
+            agent=self.agent, mode="mt5_live", alpaca_order_id="MT5-23", symbol="GBP/JPY",
+            side="buy", qty=0.01, entry_price=200, initial_stop_loss=199, stop_loss=199, status="open")
+        position = {"ticket": 23, "symbol": "GBP/JPY", "side": "buy", "avg_entry_price": 200,
+                    "current_price": 201.9, "stop_loss": 199, "take_profit": 202}
+        with patch.object(OrderExecutionService, "get_open_positions", return_value=[position]), \
+             patch.object(TradeMonitorService, "apply_protection", side_effect=[
+                 {"success": False, "error": "invalid stops"},
+                 {"success": True, "placed_orders": [{"stop_price": 200.02}]},
+             ]) as protect:
+            TradeMonitorService.auto_manage_open_positions(breakeven_trigger_r=1.25)
+            self.assertEqual(protect.call_count, 2)
+            protect.assert_called_with("GBP/JPY", protect_type="breakeven", mt5_ticket=23)
+        trade.refresh_from_db()
+        self.assertEqual(trade.stop_loss, 200.02)
+        self.assertEqual(trade.initial_stop_loss, 199)
+
+    def test_missing_ticket_never_falls_through_to_other_broker(self):
+        with patch("platform_api.services.mt5_client.get_mt5_client") as client, \
+             patch("platform_api.services.trade_monitor.get_alpaca_client") as alpaca:
+            client.return_value.get_open_positions.side_effect = [[], RuntimeError("offline")]
+            for _ in range(2):
+                result = TradeMonitorService.apply_protection("EUR/USD", "breakeven", mt5_ticket=7)
+                self.assertFalse(result["success"])
+            alpaca.assert_not_called()
 
 
 class RiskAndMicrostructureTests(TestCase):

@@ -24,9 +24,65 @@ class EconomicCalendarService:
     against extreme slippage, spread blowouts, and erratic news volatility.
     """
 
-    # Live provider (ForexFactory weekly mirror, no API key) + in-memory cache.
+    # Live provider (ForexFactory weekly mirror, no API key) + in-memory & disk stale-while-revalidate cache.
     _CACHE: dict[str, Any] = {"events_raw": [], "fetched_at": None, "source": "uninitialized"}
     _CACHE_TTL_SECONDS = 3600
+    _MAX_STALE_CACHE_SECONDS = 6 * 86400
+
+    @classmethod
+    def _disk_cache_path(cls):
+        import os
+        import sys
+        from pathlib import Path
+
+        if "test" in sys.argv:
+            return None
+        explicit = os.getenv("ECON_CALENDAR_CACHE_PATH", "").strip()
+        if explicit:
+            p = Path(explicit)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            return p
+        local_app = os.getenv("LOCALAPPDATA", "").strip()
+        if local_app:
+            p = Path(local_app) / "TradeFlowAI" / "econ_calendar_cache.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            return p
+        return None
+
+    @classmethod
+    def _save_disk_cache(cls, raw: list[dict[str, Any]], fetched_at: datetime) -> None:
+        import json
+
+        path = cls._disk_cache_path()
+        if not path:
+            return
+        try:
+            path.write_text(
+                json.dumps({"fetched_at": fetched_at.isoformat(), "events_raw": raw}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    def _load_disk_cache(cls, now: datetime) -> tuple[list[dict[str, Any]], Optional[datetime]]:
+        import json
+
+        path = cls._disk_cache_path()
+        if not path or not path.exists():
+            return [], None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw = payload.get("events_raw") or []
+            fetched_raw = payload.get("fetched_at")
+            if not isinstance(raw, list) or not raw or not fetched_raw:
+                return [], None
+            fetched_dt = datetime.fromisoformat(str(fetched_raw)).astimezone(dt_timezone.utc)
+            if (now - fetched_dt).total_seconds() <= cls._MAX_STALE_CACHE_SECONDS:
+                return raw, fetched_dt
+        except Exception:
+            pass
+        return [], None
 
     @classmethod
     def _calendar_url(cls) -> str:
@@ -133,11 +189,13 @@ class EconomicCalendarService:
     @classmethod
     def get_calendar_status(cls) -> dict[str, Any]:
         cached = cls._CACHE
+        src = cached.get("source", "uninitialized")
         return {
-            "source": cached.get("source", "uninitialized"),
+            "source": src,
             "fetched_at": cached.get("fetched_at").isoformat() if cached.get("fetched_at") else None,
             "raw_event_count": len(cached.get("events_raw", [])),
-            "is_live": cached.get("source") == "live_ff_mirror",
+            "is_live": src in ("live_ff_mirror", "live_ff_mirror_stale"),
+            "is_stale": src == "live_ff_mirror_stale",
             "url": cls._calendar_url(),
         }
 
@@ -154,7 +212,7 @@ class EconomicCalendarService:
         if cached_at and (now - cached_at).total_seconds() < cls._CACHE_TTL_SECONDS and cls._CACHE.get("events_raw"):
             raw = cls._CACHE["events_raw"]
             source = cls._CACHE.get("source", "live_ff_mirror")
-            if source == "live_ff_mirror":
+            if source in ("live_ff_mirror", "live_ff_mirror_stale"):
                 parsed = []
                 for r in raw:
                     ev = cls._parse_live_event(r, now)
@@ -164,9 +222,12 @@ class EconomicCalendarService:
                 windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
                 return sorted(windowed, key=lambda x: x["minutes_away"])
         # Fetch fresh.
+        prev_raw = list(cls._CACHE.get("events_raw") or [])
+        prev_fetched_at = cls._CACHE.get("fetched_at")
         try:
             raw, source = cls._fetch_live_raw()
             cls._CACHE = {"events_raw": raw, "fetched_at": now, "source": source}
+            cls._save_disk_cache(raw, now)
             parsed = []
             for r in raw:
                 ev = cls._parse_live_event(r, now)
@@ -174,7 +235,20 @@ class EconomicCalendarService:
                     parsed.append(ev)
             windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
             return sorted(windowed, key=lambda x: x["minutes_away"])
-        except Exception as exc:  # Offline / provider down -> explicit fallback.
+        except Exception as exc:
+            # Preserve previously fetched weekly schedule across transient DNS/network blips
+            # instead of wiping _CACHE and failing open during real red-folder releases.
+            stale_raw = prev_raw
+            stale_dt = prev_fetched_at
+            if not stale_raw or not stale_dt or (now - stale_dt).total_seconds() > cls._MAX_STALE_CACHE_SECONDS:
+                stale_raw, stale_dt = cls._load_disk_cache(now)
+            if stale_raw and stale_dt:
+                logger.warning("Economic calendar fetch failed (%s); serving cached weekly schedule from %s.", exc, stale_dt.isoformat())
+                cls._CACHE = {"events_raw": stale_raw, "fetched_at": stale_dt, "source": "live_ff_mirror_stale"}
+                parsed = [ev for r in stale_raw if (ev := cls._parse_live_event(r, now))]
+                windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
+                return sorted(windowed, key=lambda x: x["minutes_away"])
+
             cls._CACHE = {"events_raw": [], "fetched_at": now, "source": "simulated_fallback"}
             return cls._fallback_events(now, reason=str(exc))
 
@@ -184,10 +258,13 @@ class EconomicCalendarService:
         symbol: str,
         buffer_before_minutes: int = 30,
         buffer_after_minutes: int = 15,
+        fail_closed_on_unverified: bool = False,
     ) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
         """
         Determines if a pair contains a currency that has High-Impact news scheduled
         within the danger window (-30 min to +15 min).
+        When fail_closed_on_unverified=True, autonomous trades stand down if the
+        live calendar is unreachable and no cached weekly schedule exists.
         Returns: (is_blocked, reason_message, event_dict)
         """
         clean = symbol.upper().replace("/", "").replace("_", "").replace("-", "")
@@ -210,6 +287,21 @@ class EconomicCalendarService:
             return False, None, None
 
         events = cls.get_upcoming_events(hours_ahead=12)
+        url_cfg = (cls._calendar_url() or "").strip().lower()
+        calendar_intentionally_disabled = not url_cfg or url_cfg in ("disabled", "off", "none")
+        if (
+            fail_closed_on_unverified
+            and not calendar_intentionally_disabled
+            and cls._CACHE.get("source") == "simulated_fallback"
+        ):
+            return (
+                True,
+                (
+                    "ECONOMIC NEWS SHIELD UNVERIFIED: Live economic calendar feed is unreachable and no cached "
+                    "weekly schedule is available. Autonomous entries are paused until news clearance is verified."
+                ),
+                None,
+            )
 
         for event in events:
             # Global 'ALL' high-impact events (e.g. IMF meetings flagged HIGH) block everything.

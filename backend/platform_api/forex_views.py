@@ -187,7 +187,14 @@ class TradingAccountView(APIView):
 
     def get(self, request):
         overview = OrderExecutionService.get_account_overview()
-        positions = OrderExecutionService.get_open_positions()
+        positions_verified = True
+        positions_error = None
+        try:
+            positions = OrderExecutionService.get_open_positions()
+        except Exception as exc:
+            positions = []
+            positions_verified = False
+            positions_error = str(exc)
         total_unrealized = sum(p.get("unrealized_pnl", 0.0) for p in positions)
 
         return Response(
@@ -195,6 +202,8 @@ class TradingAccountView(APIView):
                 **overview,
                 "openPositionsCount": len(positions),
                 "totalUnrealizedPnl": round(total_unrealized, 2),
+                "positionsVerified": positions_verified,
+                "positionsError": positions_error,
                 "riskRules": RiskManager.get_all_rules(),
             }
         )
@@ -204,7 +213,17 @@ class TradingPositionsView(APIView):
     permission_classes = [IsTradeflowAdmin]
 
     def get(self, request):
-        positions = OrderExecutionService.get_open_positions()
+        try:
+            positions = OrderExecutionService.get_open_positions()
+        except Exception as exc:
+            return Response(
+                {
+                    "error": str(exc),
+                    "positions": [],
+                    "verified": False,
+                },
+                status=503,
+            )
         return Response(positions)
 
 
@@ -538,6 +557,10 @@ class TradingBotStatusView(APIView):
 
         if action == "stop":
             status_payload = TradingBotManager.stop()
+            return Response(status_payload)
+
+        if action == "scan_now":
+            status_payload = TradingBotManager.trigger_scan_now()
             return Response(status_payload)
 
         TradingBotManager.update_config(

@@ -29,12 +29,9 @@ The active runtime no longer depends on Firebase. Auth, persistence, backtesting
    `.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt`
 4. Run Django migrations:
    `.\.venv\Scripts\python.exe backend/manage.py migrate`
-5. Start both apps:
-   `npm run dev`
+5. Run `npm run dev` or open `Start TradeFlow AI.vbs` to start the desktop app.
 
-Frontend: [http://localhost:3000](http://localhost:3000)
-
-Backend API: [http://localhost:4000/api/v1/health](http://localhost:4000/api/v1/health)
+The launcher picks available local ports for the frontend and backend, so TradeFlow can run alongside other local applications. To stop its services, run `Stop TradeFlow AI.bat`.
 
 ## Real Market Data
 
