@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from platform_api.models import Agent, TradeLog
 from .alpaca_client import AlpacaAPIError, get_alpaca_client
-from .market_data import SYNTHETIC_SOURCE, candle_data_source, format_display_symbol, get_candles, latest_price, normalize_symbol
+from .market_data import format_display_symbol, get_candles, latest_price, normalize_symbol
 from .risk_manager import RiskManager
 from .approval import approved, fingerprint
 from .lifecycle import positive, transition, reconcile_entry, reconcile_exit
@@ -189,29 +189,15 @@ class OrderExecutionService:
         elif quantity_unit != "units":
             return {"success": False, "error": "This broker requires base units"}
 
-        # A demo price must never be allowed to route an order. This applies to
-        # manual, AI-assisted, and autonomous paths alike.
+        # Estimates are display-only, even when the caller supplies a limit price.
+        from .market_data import routing_quote
         try:
-            market_candles = get_candles(norm_sym, timeframe="1m", limit=2)
-        except ValueError as exc:
-            return {"success": False, "error": f"Order rejected: {exc}"}
-        if candle_data_source(market_candles) in {SYNTHETIC_SOURCE, "unknown", "mixed"}:
-            return {
-                "success": False,
-                "error": "Order rejected: current market data is synthetic demo data, not a broker/provider quote.",
-            }
-        # Use live broker bid/ask quote for risk & R:R evaluation so stale 1m candle
-        # closes never cause phantom R:R mismatches against MT5 fill prices.
-        curr_price = limit_price
-        if curr_price is None:
-            try:
-                from .market_data import get_forex_quote
-                live_q = get_forex_quote(disp_sym)
-                live_px = live_q.get("ask") if side.lower() == "buy" else live_q.get("bid")
-                if live_px and float(live_px) > 0:
-                    curr_price = float(live_px)
-            except Exception:
-                curr_price = None
+            quote = routing_quote(norm_sym, broker,
+                                  venue=sizing_account.get("server") if broker == "mt5" else None,
+                                  instrument=info.name if broker == "mt5" else None)
+            curr_price = limit_price or quote["ask" if side == "buy" else "bid"]
+        except Exception as exc:
+            return {"success": False, "error": f"Order rejected: no executable broker quote ({type(exc).__name__})"}
         if not positive(curr_price):
             return {"success": False, "error": "No valid quote for independent risk review"}
 
@@ -267,7 +253,7 @@ class OrderExecutionService:
         key = fingerprint([origin, intent_key or str(uuid4())])[:40]
         audit = {**(execution_audit or {}), "origin": origin, "requested": requested_qty,
                  "quantity_unit": quantity_unit, "approved_units": qty, "risk_assessment": assessment,
-                 "signal_id": signal_id, "reference_price": curr_price}
+                 "signal_id": signal_id, "reference_price": curr_price, "quote": quote}
         if signal_id:
             audit.update(approval_hash=fingerprint([strategy_version, norm_sym, signal.timeframe, params]),
                          timeframe=signal.timeframe)
@@ -288,6 +274,13 @@ class OrderExecutionService:
             spread_pips=journal.get("spread_pips")))
         if not created:
             return {"success": False, "error": "Duplicate intent", "trade_log_id": str(trade_log.pk)}
+        from .quote_quality import validate_prices
+        from .market_data_quality import _parse_time
+        try:
+            validate_prices(quote["bid"], quote["ask"], _parse_time({"time": quote["timestamp"]}, 0))
+        except (KeyError, ValueError, TypeError):
+            transition(trade_log, "rejected", reason="Quote expired during risk review")
+            return {"success": False, "error": "Quote expired during risk review"}
         transition(trade_log, "submitting")
         if broker == "mt5":
             mt5_res = mt5_client.execute_order(

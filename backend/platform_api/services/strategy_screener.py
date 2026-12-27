@@ -484,7 +484,13 @@ def screen_strategy_edge(
                 continue
 
             from .backtests import validate_candles
-            validate_candles(candles)
+            from .market_data_quality import series_quality
+            candles = validate_candles(candles)
+            quality = series_quality(candles, norm_sym, timeframe)
+            if not candles_by_symbol and (not quality["current"] or len(candles) < limit):
+                raise ValueError("Stale or incomplete provider window")
+            if not quality["completed"]:
+                raise ValueError("Incomplete candle in screening window")
             split = int(len(candles) * .6)
             discovery = precompute_features(candles[:split], norm_sym)
             params = dict(starting_balance=starting_balance, risk_pct=risk_pct, atr_mult=atr_mult,
@@ -496,11 +502,12 @@ def screen_strategy_edge(
                 candidates.append({
                     "symbol": disp_sym, "timeframe": timeframe, "dataSource": src, "barsChecked": split,
                     "playbookId": pb["id"], "playbookName": pb["name"], "playbookRegime": pb["regime"],
-                    "verdict": "MARGINAL" if qualified(stats) else "FAIL",
+                    "dataQuality": quality,
+                    "verdict": "MARGINAL" if quality["researchEligible"] and qualified(stats) else "FAIL",
                     "full": stats, "outOfSample": None,
                 })
             winner = max(candidates, key=discovery_rank)
-            if qualified(winner["full"]) and src not in {"unknown", "mixed", None}:
+            if qualified(winner["full"]) and quality["researchEligible"]:
                 frozen = [norm_sym, timeframe, winner["playbookId"], params, candles[split]["time"]]
                 winner["configHash"] = sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
                 validation = simulate_playbook_fast(precompute_features(candles, norm_sym), norm_sym,

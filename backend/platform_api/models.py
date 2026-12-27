@@ -157,13 +157,14 @@ class ChatMessage(models.Model):
 
 
 class MarketDataCache(TimeStampedModel):
+    feed_key = models.CharField(max_length=255, default="legacy")
     symbol = models.CharField(max_length=20)
     timeframe = models.CharField(max_length=8)
     limit = models.PositiveIntegerField(default=500)
     payload = models.JSONField(default=list)
 
     class Meta:
-        unique_together = ("symbol", "timeframe", "limit")
+        unique_together = ("symbol", "timeframe", "limit", "feed_key")
 
 
 class UsageEvent(models.Model):

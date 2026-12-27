@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.utils import timezone
 """Offline acceptance probes matching the December quant audit."""
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -96,10 +97,11 @@ class ResearchTests(SimpleTestCase):
             self.assertEqual(bars[-1]["time"], window["testEnd"])
 
     def test_p07_one_frozen_winner_and_no_ranking_on_holdout(self):
-        bars = [dict(c, source="mt5") for c in make_candles(420)]
+        bars = [dict(c, source="mt5", venue="Headway-Demo", instrument="EURUSD",
+                     feedKey="mt5|Headway-Demo|EURUSD") for c in make_candles(420)]
         with patch.object(screen, "simulate_playbook_fast", side_effect=[
                 dict(STATS, returnPct=i) for i in range(len(screen.PLAYBOOKS))] + [dict(STATS, expectancy=-2)]) as sim:
-            rows = screen.screen_strategy_edge(["EUR/USD"], candles_by_symbol={"EUR/USD": bars})["leaderboard"]
+            rows = screen.screen_strategy_edge(["EUR/USD"], timeframe="1h", candles_by_symbol={"EUR/USD": bars})["leaderboard"]
         self.assertEqual(sim.call_count, len(screen.PLAYBOOKS)+1)
         self.assertEqual(rows[0]["playbookId"], screen.PLAYBOOKS[-1]["id"])
         self.assertEqual(rows[0]["verdict"], "FAIL")
@@ -121,7 +123,7 @@ class ResearchTests(SimpleTestCase):
         terminal.symbol_info.return_value = SimpleNamespace(trade_contract_size=100, digits=2, point=.01,
             trade_tick_size=.01, trade_stops_level=0, volume_min=.01, volume_step=.01, volume_max=100)
         terminal.account_info.return_value = SimpleNamespace(login=7, server="Trial", trade_mode=0, equity=10000, margin_free=300, currency="USC")
-        terminal.symbol_info_tick.return_value = SimpleNamespace(ask=2000, bid=1999)
+        terminal.symbol_info_tick.return_value = SimpleNamespace(ask=2000, bid=1999, time=timezone.now().timestamp())
         terminal.positions_get.return_value = ()
         terminal.order_calc_profit.return_value = -100
         terminal.order_calc_margin.return_value = 301
@@ -253,7 +255,7 @@ class ExecutionTests(TestCase):
         for obj, name, value in [(Desk,"get_active_broker","alpaca"), (Desk,"_journal_snapshot",{}),
                                  (RiskManager,"assess_order",dict(approved=True, suggested_qty=2))]:
             self.enterContext(patch.object(obj, name, return_value=value))
-        for name, value in [("order_execution.get_alpaca_client", client), ("market_data.get_forex_quote", {"ask":100}),
+        for name, value in [("order_execution.get_alpaca_client", client), ("market_data.routing_quote", {"ask":100, "bid":99, "timestamp":timezone.now().isoformat()}),
                             ("order_execution.get_candles", [dict(close=100, source="alpaca")])]:
             self.enterContext(patch("platform_api.services."+name, return_value=value))
         return client

@@ -176,3 +176,29 @@ Regression fixtures are in `backend/platform_api/tests/test_startup_replay.py`. 
 ### Final regression evidence
 
 The full backend suite passed 229 tests and Django reported no system check issues. All 6 frontend tests passed. Network-restricted tests logged unavailable external data and transient SQLite locks. These runs do not verify external service availability. The four read-only automatic startup checks passed again with the final safeguards. Headway-Demo USC was the only terminal used for broker verification. No new orders were sent.
+
+## P1-17a/b after b4df7f2
+
+Verified GitHub main at b4df7f2. Headway-Demo USC was flat. Its native BTCUSD tick clock was approximately 7200 seconds ahead of UTC. Keep the reported timestamp, normalize using a server-specific offset and avoid inferring freshness by subtracting the observed age. No broker orders are required.
+
+### Headway read-only data verification
+
+`scripts/verify_headway_data.py` read BTCUSD bid 49652.47 and ask 49712.47 at 2026-12-27 10:13:34.277 UTC. It verified the exact MT5 server and instrument cache partition, prior-bar spread and fresh two-bar routing window without sending an order. Two captures of [2026-12-26 10:00 UTC, 2026-12-27 10:00 UTC) reused one temporary 96-bar M15 snapshot with zero unexpected gaps. SHA-256 was `034be102563a1ab942e2738c56e39837c53515d238ce91cb6f131e610fa42373`. Zero positions and pending orders. The snapshot was disposable.
+
+### P1-17a | Quote and cache identity
+
+- Migration `0011_market_cache_feed` adds a feed key to cache uniqueness. Existing payloads remain in a legacy partition. New keys bind the provider, server or feed, and exact native instrument. Synthetic display data has a separate partition. A provider-pinned request cannot substitute another source. Reject conflicting identity even on a cache hit.
+- Order routing requires two current consecutive completed one-minute bars, the selected broker's native two-sided quote, matching symbol and venue, positive finite bid and ask, and a non-crossed market. Reject quotes older than 15 seconds or more than two seconds ahead. Recheck after risk review and validate the MT5 tick before submission. Keep the observed quote in the execution audit. Only display requests can use a labeled candle estimate.
+- Preserve source timestamps, spread points, point size and bid-chart metadata. Use the prior completed bar's spread estimate in replay. Preserve stablecoin quote currencies rather than rewriting them to USD.
+- The December Headway demo clock uses a measured +7200 seconds. Set `MT5_UTC_OFFSET_SECONDS_HEADWAY_DEMO` for a different verified server clock. Other servers default to UTC. This is a fixed offset, without historical daylight-saving rules.
+
+### P1-17b | Completed data and reproducibility
+
+- Alpaca requests pin the time bounds, feed and exact instrument, follow page tokens, reject loops and conflicting duplicates, filter incomplete bars and return chronological results. FX pairs cannot be sent to the crypto endpoint.
+- The same OHLCV validator now covers backtests, screener, provider payloads, cache and snapshots. Reject mixed feeds, naive or conflicting times, malformed prices and invalid costs. Keep unknown or caller-supplied history exploratory. Require verified identity, complete intervals and current data for promotion on fresh scans.
+- The `capture_market_range` management command accepts owner ID, provider, symbol, timeframe and explicit timezone-aware start and end arguments. It persists a complete half-open interval of up to 50,000 bars. Unexpected gaps or missing boundary bars abort the capture. Historical snapshots remain distinct from current routing evidence.
+- Apply `python backend/manage.py migrate` before starting the updated backend on a persistent database. Verification used only disposable databases.
+
+### P1-17a/b regression results
+
+All 240 Django tests passed in 194.666 seconds and all 6 Vitest tests passed. Django system checks reported no issues. The backend logged blocked external requests and calendar fallback warnings. These results cover offline behavior. External service availability remains unverified.

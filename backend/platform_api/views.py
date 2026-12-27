@@ -187,7 +187,7 @@ class MarketDataStatusView(APIView):
 
         source = candle_data_source(candles)
         latest = candles[-1] if candles else None
-        quality = market_data_quality_report(candles, timeframe) if candles else None
+        quality = market_data_quality_report(candles, timeframe, symbol=symbol) if candles else None
         return Response({
             "available": bool(latest),
             "symbol": symbol.upper(),
@@ -253,15 +253,13 @@ class BacktestsView(APIView):
         serializer.is_valid(raise_exception=True)
         payload = serializer.validated_data
         supplied_candles = payload.get("candles")
-        candles = (
-            supplied_candles
-            if supplied_candles is not None
-            else get_candles(payload["symbol"], payload["timeframe"], limit=payload.get("limit", 500))
-        )
         try:
+            candles = (supplied_candles if supplied_candles is not None else
+                       get_candles(payload["symbol"], payload["timeframe"], limit=payload.get("limit", 500)))
             # Resolve and validate the selected strategies before persisting a
             # dataset, so an invalid engine mix cannot leave an orphan snapshot.
             strategy_contract_for(payload["agent"])
+            result = run_backtest(payload, candles)
             snapshot = create_market_data_snapshot(
                 request.user,
                 payload["symbol"],
@@ -272,7 +270,6 @@ class BacktestsView(APIView):
                     "requested_limit": payload.get("limit", len(candles)),
                 },
             )
-            result = run_backtest(payload, candles)
         except ValueError as exc:
             raise ValidationError({"detail": str(exc)}) from exc
 

@@ -615,6 +615,11 @@ class MT5Client:
         if (not current or current.login != account_info.login or current.currency != account_info.currency
                 or account_mode(current) != mode or getattr(current, "server", None) != server):
             return {"success": False, "error": "MT5 account changed before submission"}
+        from .quote_quality import validate_prices, tick_time
+        try:
+            validate_prices(tick.bid, tick.ask, tick_time(tick, server))
+        except (ValueError, TypeError, OSError, OverflowError):
+            return {"success": False, "error": "Cannot submit against an invalid or stale MT5 tick"}
         order_started_at = time.time()
         try:
             result = mt5.order_send(request)

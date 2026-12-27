@@ -53,7 +53,7 @@ class MarketDataPipelineTests(TestCase):
     @patch("platform_api.services.market_data._fetch_alpaca_bars", return_value=[])
     @patch("platform_api.services.market_data._fetch_mt5_bars")
     def test_valid_provider_batch_is_validated_tagged_and_cached(self, fetch_mt5, _fetch_alpaca):
-        fetch_mt5.return_value = self.valid
+        fetch_mt5.return_value = [dict(b, venue="Headway-Demo", instrument="EURUSD") for b in self.valid]
         result = market_data.get_candles("EURUSD", "1h", limit=2, force_refresh=True)
         self.assertEqual(result[0]["source"], "mt5")
         cached = MarketDataCache.objects.get(symbol="EURUSD", timeframe="1h", limit=2)
@@ -78,10 +78,10 @@ class MarketDataPipelineTests(TestCase):
             limit=2,
             payload=[make_candle("2026-01-01T10:00:00", close=0)],
         )
-        fetch_mt5.return_value = self.valid
+        fetch_mt5.return_value = [dict(b, venue="Headway-Demo", instrument="EURUSD") for b in self.valid]
         result = market_data.get_candles("EURUSD", "1h", limit=2)
         self.assertEqual(result[0]["source"], "mt5")
-        self.assertEqual(MarketDataCache.objects.get(symbol="EURUSD").payload, result)
+        self.assertEqual(MarketDataCache.objects.get(symbol="EURUSD", feed_key="mt5|Headway-Demo|EURUSD").payload, result)
 
     @patch("platform_api.services.mt5_client.get_mt5_client")
     def test_mt5_does_not_fallback_to_forming_bar_when_completed_bar_missing(self, get_client):
@@ -91,6 +91,7 @@ class MarketDataPipelineTests(TestCase):
         get_client.return_value = client
 
         mt5_mock = MagicMock()
+        mt5_mock.account_info.return_value.server = "Headway-Demo"
         mt5_mock.TIMEFRAME_M1 = 1
         mt5_mock.TIMEFRAME_M5 = 5
         mt5_mock.TIMEFRAME_M15 = 15

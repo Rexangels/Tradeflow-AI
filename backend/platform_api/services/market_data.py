@@ -11,20 +11,15 @@ from django.conf import settings
 from django.utils import timezone
 
 from platform_api.models import MarketDataCache
-from .alpaca_client import get_alpaca_client
+from .alpaca_client import get_alpaca_client, AlpacaAPIError
+from .market_data_quality import _parse_time, series_quality, INTERVAL_MINUTES
+from .quote_quality import clock_offset, tick_time, validate_prices
 from .market_data_quality import MarketDataQualityError, validate_candles
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_TIMEFRAMES = {"1m", "5m", "15m", "1h", "4h", "1d"}
-TIMEFRAME_TO_MINUTES = {
-    "1m": 1,
-    "5m": 5,
-    "15m": 15,
-    "1h": 60,
-    "4h": 240,
-    "1d": 1440,
-}
+TIMEFRAME_TO_MINUTES = INTERVAL_MINUTES
 
 # Standard realistic baseline prices for Forex major & minor pairs
 FOREX_BASE_PRICES = {
@@ -105,8 +100,8 @@ def format_display_symbol(symbol: str) -> str:
     norm = normalize_symbol(symbol)
     crypto_bases = {"BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB", "XAU", "XAG"}
     for base in crypto_bases:
-        if norm.startswith(base) and (norm.endswith("USD") or norm.endswith("USDT")):
-            return f"{base}/USD"
+        if norm in {base + suffix for suffix in ("USD", "USDT", "USDC")}:
+            return f"{base}/{norm[len(base):]}"
         if norm == base:
             return f"{base}/USD"
     if len(norm) == 6:
@@ -114,80 +109,108 @@ def format_display_symbol(symbol: str) -> str:
     return norm
 
 
-def get_forex_quote(symbol: str) -> dict:
-    """
-    Returns latest bid, ask, mid price and spread for a forex or crypto pair.
-    """
+def _alpaca_feed(norm):
+    if len(norm) <= 5 and norm.isalpha() and norm not in {"BTC", "ETH", "LTC", "DOGE", "SOL", "XRP", "ADA", "BNB", "AVAX", "BCH", "LINK"}:
+        return "stocks/iex", norm
+    for quote in ("USDT", "USDC", "USD"):
+        if norm.endswith(quote) and norm[:-len(quote)] in {"BTC", "ETH", "LTC", "DOGE", "SOL", "XRP", "ADA", "BNB", "AVAX", "BCH", "LINK"}:
+            return "crypto/us", norm[:-len(quote)] + "/" + quote
+    raise MarketDataUnavailableError("No matching Alpaca stock or crypto instrument")
+
+
+def _mt5_context(symbol):
+    from .mt5_client import get_mt5_client
+    import MetaTrader5 as mt5
+    client = get_mt5_client()
+    if not client.is_connected():
+        raise MarketDataUnavailableError("MT5 disconnected")
+    actual = client._resolve_symbol(symbol)
+    account = mt5.account_info()
+    if not actual or not account:
+        raise MarketDataUnavailableError("Unverified MT5 instrument or venue")
+    return mt5, account, actual
+
+
+def _check_session(mt5, before):
+    current = mt5.account_info()
+    if not current or (current.login, current.server) != (before.login, before.server):
+        raise MarketDataUnavailableError("MT5 session changed during market data read")
+
+
+def executable_quote(symbol, broker):
     norm = normalize_symbol(symbol)
+    if broker == "mt5":
+        mt5, account, instrument = _mt5_context(symbol)
+        tick = mt5.symbol_info_tick(instrument)
+        _check_session(mt5, account)
+        if not tick:
+            raise MarketDataUnavailableError("Missing MT5 tick")
+        venue = account.server
+        observed = tick_time(tick, venue)
+        raw_time = tick.time
+        bid, ask = float(tick.bid), float(tick.ask)
+    elif broker == "alpaca":
+        venue, instrument = _alpaca_feed(norm)
+        params = {"symbols": instrument}
+        if venue == "stocks/iex":
+            endpoint = "/v2/stocks/quotes/latest"
+            params["feed"] = "iex"
+        else:
+            endpoint = "/v1beta3/crypto/us/latest/quotes"
+        response = get_alpaca_client()._request("GET", endpoint, params=params, is_data_api=True)
+        q = response["quotes"][instrument]
+        raw_time = q["t"]
+        observed = _parse_time({"time": raw_time}, 0)
+        bid, ask = float(q["bp"]), float(q["ap"])
+    else:
+        raise MarketDataUnavailableError("Unsupported quote provider")
+    validate_prices(bid, ask, observed)
+    pip = .01 if norm.endswith("JPY") else (.0001 if norm[:3] in {"AUD","EUR","GBP","USD","NZD","CAD","CHF"} else 1)
+    return dict(symbol=format_display_symbol(norm), normalized_symbol=norm, source=broker,
+                venue=venue, instrument=instrument, executable=True, timestamp=observed.isoformat(),
+                providerTimestamp=raw_time, bid=bid, ask=ask, mid=(bid+ask)/2, spread_pips=round((ask-bid)/pip, 4))
 
+
+def routing_quote(symbol, broker, *, venue=None, instrument=None):
+    bars = get_candles(symbol, "1m", limit=2, provider=broker, force_refresh=True)
+    quality = series_quality(bars, symbol, "1m")
+    if len(bars) != 2 or not quality["researchEligible"] or not quality["current"]:
+        raise MarketDataUnavailableError("Unverified, stale, forming or incomplete broker candles")
+    quote = executable_quote(symbol, broker)
+    if (quote.get("executable") is not True or quote.get("source") != broker
+            or quote.get("normalized_symbol") != normalize_symbol(symbol)
+            or (venue and quote.get("venue") != venue) or (instrument and quote.get("instrument") != instrument)
+            or any(quote.get(k) != bars[-1].get(k) for k in ("venue", "instrument", "source"))):
+        raise MarketDataUnavailableError("Order and quote feed mismatch")
+    validate_prices(quote["bid"], quote["ask"], _parse_time({"time": quote["timestamp"]}, 0))
+    return quote
+
+
+def get_forex_quote(symbol: str) -> dict:
     from .order_execution import OrderExecutionService
-    if OrderExecutionService.get_active_broker() == "mt5":
-        try:
-            from .mt5_client import get_mt5_client
-            client = get_mt5_client()
-            if client.is_connected():
-                import MetaTrader5 as mt5
-                actual = client._resolve_symbol(symbol)
-                if actual:
-                    tick = mt5.symbol_info_tick(actual)
-                    sym_info = mt5.symbol_info(actual)
-                    if tick and sym_info:
-                        is_crypto = any(k in norm for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB")) or tick.bid > 500
-                        if is_crypto:
-                            spread_val = round(tick.ask - tick.bid, 2 if tick.bid > 1.0 else 4)
-                            spread_pips = spread_val
-                        else:
-                            pip_size = 0.01 if "JPY" in norm else 0.0001
-                            spread_pips = round(sym_info.spread * sym_info.point / pip_size, 1)
-
-                        mid = round((tick.bid + tick.ask) / 2.0, sym_info.digits)
-                        return {
-                            "symbol": format_display_symbol(symbol),
-                            "normalized_symbol": norm,
-                            "bid": round(tick.bid, sym_info.digits),
-                            "ask": round(tick.ask, sym_info.digits),
-                            "mid": mid,
-                            "spread_pips": spread_pips,
-                            "source": "MetaTrader 5 (Exness)",
-                            "timestamp": timezone.now().isoformat(),
-                        }
-        except Exception:
-            pass
-
-    mid = latest_price(norm, timeframe="1m")
-    pip_size = 0.01 if "JPY" in norm else 0.0001
-    spread_pips = FOREX_SPREADS_PIPS.get(norm, 1.2)
-    half_spread = (spread_pips * pip_size) / 2.0
-
-    bid = round(mid - half_spread, 5 if "JPY" not in norm else 3)
-    ask = round(mid + half_spread, 5 if "JPY" not in norm else 3)
-
-    return {
-        "symbol": format_display_symbol(symbol),
-        "normalized_symbol": norm,
-        "bid": bid,
-        "ask": ask,
-        "mid": mid,
-        "spread_pips": spread_pips,
-        "timestamp": timezone.now().isoformat(),
-    }
+    try:
+        return executable_quote(symbol, OrderExecutionService.get_active_broker())
+    except Exception:
+        logger.warning("Native quote unavailable for %s. Display estimate only.", symbol)
+    norm = normalize_symbol(symbol)
+    bars = get_candles(norm, timeframe="1m", limit=2)
+    mid = float(bars[-1]["close"])
+    spread = FOREX_SPREADS_PIPS.get(norm, 1.2)
+    half = spread * (.01 if norm.endswith("JPY") else .0001) / 2
+    return dict(symbol=format_display_symbol(norm), normalized_symbol=norm, bid=mid-half, ask=mid+half,
+                mid=mid, spread_pips=spread, source="candle_estimate", executable=False,
+                timestamp=bars[-1]["time"])
 
 
-def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bool = False) -> list[dict]:
+def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bool = False, *, start=None, end=None) -> list[dict]:
     """
     Fetch real historical candles directly from connected Exness MT5 terminal.
     By default (include_forming=False), starts at pos=1 (last completed bar)
     so unclosed forming bars never cause mid-bar indicator repainting.
     """
     try:
-        from .mt5_client import get_mt5_client
-        client = get_mt5_client()
-        if not client.is_connected():
-            return []
-        import MetaTrader5 as mt5
-        actual = client._resolve_symbol(symbol)
-        if not actual:
-            return []
+        mt5, account, actual = _mt5_context(symbol)
+        offset = clock_offset(account.server)
         tf_map = {
             "1m": mt5.TIMEFRAME_M1,
             "5m": mt5.TIMEFRAME_M5,
@@ -198,7 +221,11 @@ def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bo
         }
         mt5_tf = tf_map.get(timeframe, mt5.TIMEFRAME_H1)
         start_pos = 0 if include_forming else 1
-        rates = mt5.copy_rates_from_pos(actual, mt5_tf, start_pos, limit)
+        if start is None:
+            rates = mt5.copy_rates_from_pos(actual, mt5_tf, start_pos, limit)
+        else:
+            shift = timedelta(seconds=offset)
+            rates = mt5.copy_rates_range(actual, mt5_tf, start + shift, end + shift - timedelta(seconds=1))
         # Never fall back from the last completed bar (pos=1) to pos=0:
         # pos=0 is the currently forming candle and can repaint during research.
         if rates is None or len(rates) == 0:
@@ -208,11 +235,18 @@ def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bo
         point = float(getattr(info, "point", 0) or 0)
         bid_chart = getattr(info, "chart_mode", None) == getattr(mt5, "SYMBOL_CHART_MODE_BID", 0)
         previous_spread = None
+        _check_session(mt5, account)
         for r in rates:
-            dt = datetime.fromtimestamp(r[0], tz=dt_timezone.utc).isoformat()
+            stamp = int(r[0]) - offset
+            if not include_forming and stamp + TIMEFRAME_TO_MINUTES[timeframe] * 60 > timezone.now().timestamp():
+                raise MarketDataQualityError("MT5 returned a future or incomplete bar")
+            dt = datetime.fromtimestamp(stamp, tz=dt_timezone.utc).isoformat()
             candles.append({
                 "time": dt,
-                "timestamp": int(r[0]),
+                "timestamp": stamp, "providerTimestamp": int(r[0]), "utcOffsetSeconds": offset,
+                "instrument": actual, "venue": account.server,
+                "spreadPoints": int(r[6]) if len(r) > 6 else None,
+                "point": point,
                 **({"priceBasis": "bid"} if bid_chart else {}),
                 **({"spreadPrice": previous_spread} if previous_spread is not None else {}),
                 "open": float(r[1]),
@@ -224,99 +258,88 @@ def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bo
             # A completed bar's reported spread is only available to the next open.
             previous_spread = int(r[6]) * point if len(r) > 6 and point > 0 and int(r[6]) > 0 else None
         return _with_source(candles, "mt5")
-    except Exception:
+    except Exception as exc:
+        logger.warning("MT5 bars unavailable for %s (%s)", symbol, type(exc).__name__)
         return []
 
 
-def get_candles(symbol: str, timeframe: str = "1h", limit: int = 500, force_refresh: bool = False) -> list[dict]:
-    """
-    Fetch OHLCV candles for a given symbol and timeframe.
-    Tries real MT5 first, then Alpaca, then synthesis only when explicitly in
-    synthetic demo mode.
-    """
-    normalized_symbol = normalize_symbol(symbol)
-    if timeframe not in SUPPORTED_TIMEFRAMES:
-        raise ValueError(f"Unsupported timeframe: {timeframe}. Must be one of {SUPPORTED_TIMEFRAMES}")
-
-    fallback_mode = getattr(settings, "MARKET_DATA_FALLBACK_MODE", "strict").lower()
-    cache_entry = MarketDataCache.objects.filter(
-        symbol=normalized_symbol,
-        timeframe=timeframe,
-        limit=limit,
-    ).first()
-
+def get_candles(symbol: str, timeframe: str = "1h", limit: int = 500, force_refresh: bool = False,
+                *, provider=None) -> list[dict]:
+    """A pinned provider never falls through to another feed or synthetic data."""
+    norm = normalize_symbol(symbol)
+    if timeframe not in SUPPORTED_TIMEFRAMES or limit < 1 or provider not in (None, "mt5", "alpaca"):
+        raise ValueError("Unsupported timeframe, limit or provider")
+    base = dict(symbol=norm, timeframe=timeframe, limit=limit)
     ttl = timedelta(seconds=getattr(settings, "MARKET_DATA_CACHE_TTL_SECONDS", 60))
-    if cache_entry and not force_refresh and timezone.now() - cache_entry.updated_at <= ttl:
-        try:
-            validate_candles(cache_entry.payload)
-            cached_source = candle_data_source(cache_entry.payload)
-            if fallback_mode == "synthetic" or cached_source not in {SYNTHETIC_SOURCE, "unknown", "mixed"}:
-                return cache_entry.payload
-        except (MarketDataQualityError, TypeError, AttributeError) as exc:
-            logger.warning("Ignoring invalid market-data cache for %s %s: %s", normalized_symbol, timeframe, exc)
+    demo = not provider and getattr(settings, "MARKET_DATA_FALLBACK_MODE", "strict").lower() == "synthetic"
+    from .order_execution import OrderExecutionService
+    preferred = provider or OrderExecutionService.get_active_broker()
+    feeds = [provider] if provider else (["alpaca", "mt5"] if preferred == "alpaca" else ["mt5", "alpaca"])
 
-    def cache_validated(bars: list[dict], source: str) -> list[dict]:
-        tagged = _with_source(bars, source)
+    def save(bars, source, venue, instrument):
+        key = "|".join((source, venue, instrument))
+        if any(b.get("feedKey", key) != key or b.get("source", source) != source or b.get("venue", venue) != venue
+               or b.get("instrument", instrument) != instrument for b in bars):
+            raise MarketDataQualityError("Conflicting feed identity")
+        tagged = [dict(b, source=source, venue=venue, instrument=instrument, feedKey=key) for b in bars]
         validate_candles(tagged)
-        MarketDataCache.objects.update_or_create(
-            symbol=normalized_symbol,
-            timeframe=timeframe,
-            limit=limit,
-            defaults={"payload": tagged},
-        )
+        MarketDataCache.objects.update_or_create(**base, feed_key=key, defaults={"payload": tagged})
         return tagged
 
-    # 1. Attempt to load real historical candles from MetaTrader 5 (Exness).
-    try:
-        mt5_bars = _fetch_mt5_bars(normalized_symbol, timeframe, limit)
-        if mt5_bars:
-            return cache_validated(mt5_bars, "mt5")
-    except (MarketDataQualityError, TypeError, ValueError) as exc:
-        logger.warning("Rejecting MT5 candles for %s %s: %s", normalized_symbol, timeframe, exc)
-    except Exception as exc:
-        logger.warning("MT5 market-data fetch failed for %s %s: %s", normalized_symbol, timeframe, exc)
+    def cached(source, venue, instrument):
+        key = "|".join((source, venue, instrument))
+        query = MarketDataCache.objects.filter(**base, feed_key=key)
+        if source != SYNTHETIC_SOURCE:
+            query = query.filter(updated_at__gte=timezone.now()-ttl)
+        entry = query.first()
+        if entry:
+            try:
+                validate_candles(entry.payload)
+                if all((b.get("source"), b.get("venue"), b.get("instrument"), b.get("feedKey"))
+                       == (source, venue, instrument, key) for b in entry.payload):
+                    return entry.payload
+            except MarketDataQualityError:
+                logger.warning("Rejected invalid cache for %s", norm)
+        return None
 
-    # 2. Attempt to load candles from Alpaca API if available.
-    try:
-        alpaca_bars = _fetch_alpaca_bars(normalized_symbol, timeframe, limit)
-        if alpaca_bars:
-            return cache_validated(alpaca_bars, "alpaca")
-    except (MarketDataQualityError, TypeError, ValueError) as exc:
-        logger.warning("Rejecting Alpaca candles for %s %s: %s", normalized_symbol, timeframe, exc)
-    except Exception as exc:
-        logger.warning("Alpaca market-data fetch failed for %s %s: %s", normalized_symbol, timeframe, exc)
+    for source in feeds:
+        expected = None
+        try:
+            if source == "alpaca":
+                expected = _alpaca_feed(norm)
+            elif not force_refresh:
+                from . import mt5_client as gateway
+                client = gateway.get_mt5_client()
+                current = gateway.mt5.account_info() if gateway.MT5_AVAILABLE and client._connected else None
+                if current:
+                    actual = client._resolve_symbol(norm)
+                    if actual:
+                        expected = current.server, actual
+            if expected and not force_refresh:
+                hit = cached(source, *expected)
+                if hit:
+                    if source == "mt5":
+                        _check_session(gateway.mt5, current)
+                    return hit
+            fetch = _fetch_mt5_bars if source == "mt5" else _fetch_alpaca_bars
+            bars = fetch(norm, timeframe, limit)
+            if bars:
+                if source == "mt5":
+                    actual = bars[0]["venue"], bars[0]["instrument"]
+                    if expected and actual != expected:
+                        raise MarketDataQualityError("Session changed during fetch")
+                    expected = actual
+                return save(bars, source, *expected)
+        except (ValueError, TypeError, KeyError, AttributeError, ImportError, OSError, AlpacaAPIError) as exc:
+            logger.warning("Rejected %s data for %s: %s", source, norm, exc)
+    if demo:
+        return cached(SYNTHETIC_SOURCE, "local", norm) or save(
+            _generate_forex_candles(norm, timeframe, limit), SYNTHETIC_SOURCE, "local", norm)
+    raise MarketDataUnavailableError("Real market data is unavailable. Synthetic candles are disabled in strict mode.")
 
-    # Generated candles are useful for a UI demo only. They must never be a
-    # hidden fallback for research, paper-trading validation, or live routing.
-    # In demo mode, retain a last-known cache rather than replacing it with a
-    # generated series after a temporary provider outage.
-    if cache_entry and fallback_mode == "synthetic":
-        return cache_entry.payload
-    if fallback_mode != "synthetic":
-        raise MarketDataUnavailableError(
-            "Real market data is unavailable. Synthetic candles are disabled in strict mode. "
-            "Connect MT5/Alpaca or explicitly enable synthetic demo mode."
-        )
 
-    # 3. High-fidelity realistic forex candle generation (explicit demo mode)
-    payload = _with_source(_generate_forex_candles(normalized_symbol, timeframe, limit), SYNTHETIC_SOURCE)
-    validate_candles(payload)
-    MarketDataCache.objects.update_or_create(
-        symbol=normalized_symbol,
-        timeframe=timeframe,
-        limit=limit,
-        defaults={"payload": payload},
-    )
-    return payload
-
-
-def market_data_quality_report(candles: list[dict], timeframe: str, now=None) -> dict:
-    """Return non-destructive freshness and interval-gap diagnostics.
-
-    Gaps are reported, not automatically repaired or rejected: market sessions,
-    weekends and holidays can legitimately create discontinuities. Freshness is
-    approximate until provider-specific trading calendars are available.
-    """
+def market_data_quality_report(candles: list[dict], timeframe: str, now=None, *, symbol=None) -> dict:
+    """Report raw gaps separately from session-aware research and routing checks."""
     summary = validate_candles(candles)
     if timeframe not in TIMEFRAME_TO_MINUTES:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
@@ -351,78 +374,61 @@ def market_data_quality_report(candles: list[dict], timeframe: str, now=None) ->
         "freshness": "stale" if age_seconds > stale_after_seconds else "recent",
         "gap_count": gap_count,
         "missing_intervals_estimate": missing_intervals,
-        "gap_policy": "diagnostic_only_market_calendar_not_applied",
+        "gap_policy": "weekly_session_filter" if symbol else "diagnostic_only_market_calendar_not_applied",
+        **(series_quality(candles, symbol, timeframe, now=checked_at) if symbol else {}),
     }
 
 
 def latest_price(symbol: str, timeframe: str = "1m") -> float:
     candles = get_candles(symbol, timeframe, limit=2)
     if not candles:
-        norm = normalize_symbol(symbol)
-        return FOREX_BASE_PRICES.get(norm, 1.0)
+        raise MarketDataUnavailableError("No price available")
     return float(candles[-1]["close"])
 
 
-def _fetch_alpaca_bars(symbol: str, timeframe: str, limit: int) -> list[dict]:
-    """
-    Query Alpaca Market Data v2 bars endpoint.
-    """
+def _fetch_alpaca_bars(symbol, timeframe, limit, *, start=None, end=None):
+    """Page backwards through a fixed UTC window. Only complete bars can enter the result."""
+    venue, instrument = _alpaca_feed(normalize_symbol(symbol))
+    interval = timedelta(minutes=TIMEFRAME_TO_MINUTES[timeframe])
+    now = timezone.now()
+    cutoff = min(now, end) if end else now
+    stock = venue == "stocks/iex"
+    endpoint = "/v2/stocks/bars" if stock else "/v1beta3/crypto/us/bars"
+    lower = start or cutoff - max(timedelta(days=10 if stock else 1), interval * (limit + 2) * (8 if stock else 2))
+    if lower >= cutoff:
+        raise MarketDataQualityError("Empty historical range")
+    tf = {"1m":"1Min", "5m":"5Min", "15m":"15Min", "1h":"1Hour", "4h":"4Hour", "1d":"1Day"}
+    params = dict(symbols=instrument, timeframe=tf[timeframe], limit=min(limit+1, 10000),
+                  start=lower.isoformat(), end=cutoff.isoformat(), sort="desc")
+    if stock:
+        params.update(feed="iex", adjustment="raw")
     client = get_alpaca_client()
-    timeframe_map = {
-        "1m": "1Min",
-        "5m": "5Min",
-        "15m": "15Min",
-        "1h": "1Hour",
-        "4h": "4Hour",
-        "1d": "1Day",
-    }
-    alpaca_tf = timeframe_map.get(timeframe, "1Hour")
-
-    # Alpaca Crypto/Forex bars endpoint
-    # E.g. GET /v1beta3/crypto/us/bars?symbols=BTC/USD&timeframe=1Hour&limit=500
-    display_sym = format_display_symbol(symbol)
-    norm = normalize_symbol(symbol)
-    is_stock = len(norm) <= 5 and norm.isalpha()
-
-    try:
-        if is_stock:
-            # US Stock bars endpoint: /v2/stocks/bars?symbols=AAPL&timeframe=...
-            data = client._request(
-                "GET",
-                "/v2/stocks/bars",
-                params={"symbols": norm, "timeframe": alpaca_tf, "limit": limit},
-                is_data_api=True,
-            )
-            bars = data.get("bars", {}).get(norm, [])
-        elif "/" in display_sym or "BTC" in norm or "ETH" in norm:
-            data = client._request(
-                "GET",
-                "/v1beta3/crypto/us/bars",
-                params={"symbols": display_sym, "timeframe": alpaca_tf, "limit": limit},
-                is_data_api=True,
-            )
-            bars = data.get("bars", {}).get(display_sym, [])
-        else:
-            return []
-
-        if bars:
-            result = []
-            for b in bars:
-                result.append(
-                    {
-                        "time": b.get("t"),
-                        "open": float(b.get("o")),
-                        "high": float(b.get("h")),
-                        "low": float(b.get("l")),
-                        "close": float(b.get("c")),
-                        "volume": float(b.get("v", 0)),
-                    }
-                )
-            return result
-    except Exception:
-        pass
-
-    return []
+    seen = set()
+    bars = {}
+    for _ in range(100):
+        data = client._request("GET", endpoint, params=dict(params), is_data_api=True)
+        for b in data["bars"].get(instrument, []):
+            at = _parse_time({"time": b["t"]}, 0)
+            if at < lower or at + interval > cutoff:
+                continue
+            row = dict(time=at.isoformat(), open=float(b["o"]), high=float(b["h"]),
+                       low=float(b["l"]), close=float(b["c"]), volume=float(b["v"]),
+                       venue=venue, instrument=instrument, source="alpaca")
+            if at in bars and bars[at] != row:
+                raise MarketDataQualityError("Conflicting duplicate provider bar")
+            bars[at] = row
+        token = data.get("next_page_token")
+        if not token or (start is None and len(bars) >= limit):
+            break
+        if token in seen:
+            raise MarketDataQualityError("Repeated pagination token")
+        seen.add(token)
+        params["page_token"] = token
+    else:
+        raise MarketDataQualityError("Incomplete pagination")
+    if start is not None and len(bars) > limit:
+        raise MarketDataQualityError("Requested date range exceeds bar limit")
+    return [bars[at] for at in sorted(bars)[-limit:]]
 
 
 def _generate_forex_candles(symbol: str, timeframe: str, limit: int) -> list[dict]:

@@ -10,6 +10,7 @@ from .fills import bracket, conversion, base_units, bar_costs, carry_cost, track
 from .indicators import calculate_bollinger_bands, calculate_ema, calculate_rsi
 from .model_analysis import analyze_model
 from .market_data import SYNTHETIC_SOURCE, candle_data_source
+from .market_data_quality import validate_candles as validate_batch, series_quality, _parse_time
 from .strategy_registry import strategy_contract_for, strategy_engine_for
 
 
@@ -48,6 +49,13 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
 
     symbol = payload["symbol"].upper()
     timeframe = payload["timeframe"]
+    quality = series_quality(validated_candles, symbol, timeframe)
+    if not quality["current"] or len(candles) < payload.get("limit", 0):
+        quality["researchEligible"] = False
+    if payload.get("candles") is not None:
+        quality.update(verifiedFeed=False, researchEligible=False)
+    if not quality["completed"]:
+        raise ValueError("Backtests require completed candles")
     raw_settings = payload.get("settings", {}) or {}
     norm_sym = symbol.replace("/", "").replace("_", "").replace("-", "").upper()
     is_crypto_asset = any(k in norm_sym for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "LTC", "ADA", "BNB"))
@@ -131,7 +139,12 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
     if not model_analysis["available"]:
         warnings.extend(model_analysis["explanation"]["caveats"])
 
+    if not quality["researchEligible"]:
+        warnings.append("Unverified feed identity or unexpected gaps. Results are exploratory only.")
+        if walk_forward.get("verdict") == "pass":
+            walk_forward["verdict"] = "unverified"
     result["validation"] = {
+        "dataQuality": quality,
         "candlesChecked": len(validated_candles),
         "isSorted": True,
         "dataSource": data_source,
@@ -147,48 +160,10 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
 
 
 def validate_candles(candles: list[dict]) -> list[dict]:
-    if not candles:
-        raise ValueError("Candle data is required.")
-
-    validated: list[dict] = []
-    previous_time: datetime | None = None
-    for index, candle in enumerate(candles):
-        missing_keys = [key for key in ("time", "open", "high", "low", "close", "volume") if key not in candle]
-        if missing_keys:
-            raise ValueError(f"Candle at index {index} is missing fields: {', '.join(missing_keys)}.")
-
-        timestamp = trade_timestamp(str(candle["time"]))
-        open_price = float(candle["open"])
-        high_price = float(candle["high"])
-        low_price = float(candle["low"])
-        close_price = float(candle["close"])
-        volume = float(candle["volume"])
-
-        if not all(isfinite(x) for x in (open_price, high_price, low_price, close_price, volume)):
-            raise ValueError(f"Candle {index} must be finite")
-        if min(open_price, high_price, low_price, close_price) <= 0 or volume < 0:
-            raise ValueError(f"Candle at index {index} contains negative values.")
-        if high_price < max(open_price, close_price) or low_price > min(open_price, close_price):
-            raise ValueError(f"Candle at index {index} has inconsistent OHLC values.")
-        if previous_time is not None and timestamp <= previous_time:
-            raise ValueError("Candle timestamps must be strictly increasing.")
-
-        validated.append(
-            {
-                "time": timestamp.isoformat(),
-                "open": open_price,
-                "high": high_price,
-                "low": low_price,
-                "close": close_price,
-                "volume": volume,
-                "conversionRates": candle.get("conversionRates", {}),
-                **{key: candle[key] for key in ("priceBasis", "spreadPrice", "slippageRate", "feeRate",
-                   "longFinancingPerUnit", "shortFinancingPerUnit") if key in candle},
-            }
-        )
-        previous_time = timestamp
-
-    return validated
+    validate_batch(candles)
+    return [dict(c, time=_parse_time(c, i).isoformat(),
+                 **{k: float(c[k]) for k in ("open", "high", "low", "close", "volume")})
+            for i, c in enumerate(candles)]
 
 
 def trade_timestamp(value: str) -> datetime:

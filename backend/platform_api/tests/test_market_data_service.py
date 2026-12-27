@@ -25,7 +25,7 @@ class MarketDataServiceTests(TestCase):
     @override_settings(MARKET_DATA_FALLBACK_MODE="synthetic")
     @patch("platform_api.services.market_data._fetch_mt5_bars", return_value=[])
     @patch("platform_api.services.market_data._fetch_alpaca_bars", return_value=[])
-    def test_get_candles_falls_back_to_cached_payload_when_fetch_fails(self, _mock_alpaca, _mock_mt5):
+    def test_unscoped_cache_cannot_be_reused_when_fetch_fails(self, _mock_alpaca, _mock_mt5):
         cached_payload = [
             {
                 "time": "2026-01-01T00:00:00+00:00",
@@ -45,7 +45,8 @@ class MarketDataServiceTests(TestCase):
 
         candles = get_candles("BTCUSDT", "1h", limit=2, force_refresh=True)
 
-        self.assertEqual(candles, cached_payload)
+        self.assertNotEqual(candles, cached_payload)
+        self.assertEqual(candles[0]["source"], "synthetic_demo")
 
     @override_settings(MARKET_DATA_FALLBACK_MODE="synthetic")
     @patch("platform_api.services.market_data._fetch_mt5_bars", return_value=[])

@@ -45,8 +45,9 @@ class CapitalSafetyExecutionTests(TestCase):
             holding_behavior="swing", strategies=[],
         )
 
-    @patch("platform_api.services.market_data.get_forex_quote", return_value={"ask": 100.0})
+    @patch("platform_api.services.market_data.routing_quote")
     def test_alpaca_refuses_naked_fallback_when_bracket_rejected(self, _quote):
+        _quote.return_value = dict(bid=99, ask=100, timestamp=timezone.now().isoformat())
         mock_client = MagicMock()
         mock_client.mode = "paper"
         mock_client.place_order.side_effect = AlpacaAPIError("bracket not supported")

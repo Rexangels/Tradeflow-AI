@@ -156,7 +156,7 @@ class Command(BaseCommand):
                         owner=owner,
                         symbol=normalized,
                         timeframe=tf,
-                        source__in=["mt5", "alpaca", "yfinance", "provider"],
+                        source__in=["mt5", "alpaca"], validation_report__researchEligible=True,
                     ).order_by("-retrieved_at").first()
                     if cached_snapshot is not None and len(cached_snapshot.candles) >= 120:
                         candles = cached_snapshot.candles
@@ -227,7 +227,10 @@ class Command(BaseCommand):
                     ret_pct = float(m.get("totalReturnPct") or 0.0)
                     max_dd = float(m.get("maxDrawdownPct") or 0.0)
                     wf_verdict = str(wf.get("verdict") or "n/a")
-                    provenance_ok = source in {"mt5", "alpaca", "yfinance", "provider"}
+                    from platform_api.services.market_data_quality import series_quality
+                    quality = series_quality(candles, sym, tf)
+                    provenance_ok = (quality["researchEligible"] and quality["current"]
+                                     and len(candles) == bars and not used_cached_snapshot)
                     verdict = _classify_edge(
                         trades, pf, ret_pct, max_dd, wf,
                         holdout=holdout, provenance_ok=provenance_ok,
