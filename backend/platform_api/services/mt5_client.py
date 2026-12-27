@@ -19,6 +19,11 @@ except ImportError:
     MT5_AVAILABLE = False
 
 
+def mt5_intent_comment(key):
+    """The installed Python bridge rejects long tracking strings before submission."""
+    return key[:24]
+
+
 def normalise_mt5_volume(requested_volume: float, symbol_info: Any = None) -> float:
     """Return a broker-valid volume rounded DOWN; never upscale to a minimum lot."""
     requested = float(requested_volume)
@@ -442,7 +447,7 @@ class MT5Client:
             "price": float(price),
             "deviation": 20,
             "magic": 100200,
-            "comment": comment[:31],
+            "comment": mt5_intent_comment(comment),
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": filling_mode,
         }
@@ -597,7 +602,7 @@ class MT5Client:
                             or int(getattr(pos, "ticket", 0) or 0) == int(result.order or 0)
                             or (
                                 getattr(pos, "magic", None) == 100200
-                                and getattr(pos, "comment", "") == comment[:31]
+                                and getattr(pos, "comment", "") == mt5_intent_comment(comment)
                                 and float(getattr(pos, "time", 0) or 0) >= order_started_at - 2
                             )
                         ]

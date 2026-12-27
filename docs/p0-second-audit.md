@@ -130,3 +130,40 @@ MT5 quote visibility was restored for EURGBP, XAUUSD and BTCUSD. The temporary r
 ### Regression run on 27 December
 
 Local revision 4bfe2bf passed all 210 Django tests in 310.038 seconds. Django system checks passed. Provider requests were blocked in the isolated suite and a transient SQLite lock was logged. The broker observations above came from separate authenticated probes. No frontend files changed. GitHub main was verified at 49757cf before and after the probes. The follow-up stays on the local review branch.
+
+## 2026-12-27 MT5 demo follow-up
+
+GitHub main and local main reached 625a34ca834da7a44c3d48a4676fbd5f278edb2e before verification. The operator opened an Exness USD demo. Native MT5 mode confirmed DEMO, zero positions and zero orders at preflight. [Exness account rules](https://get.exness.help/hc/en-us/articles/4408633634322-How-to-create-trading-accounts) exclude Standard Cent demos. Treat this session as USD-only evidence. Keep USC playback separate. No real-money orders or account switching are authorized for this round.
+
+### P0-13 demo execution and tracking correction
+
+SOLUSDm preflight returned 10017 (trade disabled). No SOL order was sent. BTCUSDm accepted a short comment but the Python bridge returned −2 for a 30-character comment before transmission. The app previously supplied 31 characters. The demo probe used 24. The adapter now emits at most 24, journals the exact value and preserves the old 31-character lookup for pre-existing intents. The full database idempotency key remains unchanged.
+
+One protected BTCUSDm buy was sent through the MT5 adapter on the confirmed USD demo after the operator enabled Algo Trading. A guard checked the server, account, native demo status, flat account, minimum volume and stop risk immediately before submission. Broker order_check returned zero. Requested and filled volume were 0.01 lot. Fill 49262.93, confirmed SL 49243.21, TP 49307.21, native post-fill stop risk $0.20 and margin $0.25. A deliberately unacknowledged in-memory journal intent recovered the correct ticket by comment, account, magic number and symbol. It stayed quarantined as unprotected until reconciliation, even though the independent readback confirmed both protective levels. The exact-ticket close filled at 49256.53. Broker history and the journal recorded a $0.06 demo loss and zero fees. Zero positions and zero orders remained.
+
+The probe used the real adapter and an isolated Django database with a guarded terminal binding. It did not restart a worker, simulate a network outage, trigger an emergency exit or cause a broker partial fill. Do not claim those scenarios as broker-proven. No real funds were involved.
+
+### P0-10 demo evidence and remaining limits
+
+The read-only demo comparison rounded 0.019 lot down to 0.01. Each instrument had a minimum and step of 0.01. All five final order_check responses returned zero. This is preflight evidence only. The sole actual demo fill was the separate BTCUSDm round trip described above.
+
+| Pair | Demo USD loss | Modeled USC at stop | Modeled USC on Trial10 basis | Demo margin USD |
+| --- | ---: | ---: | ---: | ---: |
+| EURUSD | −10.71 | −10.71000 | −10.71000 | 0.54 |
+| USDJPY | −10.01 | −10.10277 | −10.00500 | 0.50 |
+| EURGBP | −10.71 | −10.70548 | −10.70548 | 0.54 |
+| XAUUSD | −36.37 | −36.36900 | −36.36900 | 1.82 |
+| BTCUSD | −4.93 | −4.92900 | −4.92900 | 0.25 |
+
+The columns have different denominations. A modeled loss of 10.71 USC is $0.1071. Matching numbers do not mean equal dollar exposure. The model uses the previous USC account’s 0.01 payout scale. USDJPY demo entry 161.972, bid 161.919 and hypothetical stop 160.352 produced a $10.01 broker loss. Additional adverse moves of 1, 2, 3 and 5 yen produced $6.18, $12.35, $18.53 and $30.88 at the current bid. Keep the original stop-rate comparison visible. EURGBP first returned zero margin before the conversion quote was loaded. A later check with GBPUSDm available returned positive margin. Keep rejecting unavailable or zero margin.
+
+**Disposition.** P0-10 has USD demo sizing and margin evidence. Native USC execution and production cent sizing remain unverified. P0-13 has a successful protected demo fill, recovery from a missing acknowledgement and full close. Broker partial fills, actual process interruption and emergency exit remain open. Do not enable live automation. The final broker check showed zero orders and positions. The operator enabled Algo Trading for the demo and controls that switch.
+
+Reproduce the non-submitting checks with the demo already connected and isolated from other bots. No credentials are written to the project.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/demo_verify.py --compare-usd-demo
+.\.venv\Scripts\python.exe backend/manage.py test platform_api.tests.test_p0 platform_api.tests.test_mt5_risk_safety platform_api.tests.test_phase3_mt5_adapter
+```
+
+All 28 focused tests passed. The complete 210-test result above belongs to the preceding revision. No second order was submitted for the comment fix. Separate preflight probes rejected 31 characters and accepted 24.

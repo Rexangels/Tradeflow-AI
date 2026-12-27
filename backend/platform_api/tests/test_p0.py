@@ -275,6 +275,21 @@ class ExecutionTests(TestCase):
                 row.refresh_from_db()
                 self.assertEqual(row.status, state)
         self.assertEqual(row.qty, 1000)
+        for i, length in enumerate((24, 31)):
+            key = str(i) * 40
+            audit = dict(account="7", broker_symbol="EURUSD", contract_size=100000)
+            if length == 24:
+                audit["broker_comment"] = mt5_client.mt5_intent_comment(key)
+            item = TradeLog.objects.create(intent_key=key, symbol="EUR/USD", side="buy", qty=0,
+                mode="mt5_demo", status="submitting", execution_audit=audit)
+            terminal.positions_get.return_value += [SimpleNamespace(ticket=10+i, comment=key[:length],
+                symbol="EURUSD", magic=100200, volume=.01, price_open=1.05)]
+            with patch.object(mt5_client, "MT5_AVAILABLE", True), patch.object(mt5_client, "mt5", terminal), \
+                    patch.object(mt5_client, "get_mt5_client", return_value=client):
+                Desk.sync_closed_mt5_trade_logs()
+                item.refresh_from_db()
+                self.assertEqual(item.alpaca_order_id, f"MT5-{10+i}")
+                self.assertEqual(item.status, "unprotected")
         terminal.order_send.assert_not_called()
 
     def test_p13_refuses_ambiguous_symbol_close(self):
@@ -308,6 +323,9 @@ class ExecutionTests(TestCase):
                                    quantity_unit=unit, intent_key=unit)
                 self.assertEqual(RiskManager.assess_order.call_args.kwargs["qty"], expected)
                 self.assertEqual(mt5.execute_order.call_args.kwargs["volume"], expected / 100)
+                comment = mt5.execute_order.call_args.kwargs["comment"]
+                self.assertEqual(len(comment), 24)
+                self.assertEqual(TradeLog.objects.get(intent_key__startswith=comment).execution_audit["broker_comment"], comment)
 
     def test_p04_usc_nominal_contract_vs_broker_losses(self):
         from platform_api.services.fills import effective_contract_size

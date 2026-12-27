@@ -58,3 +58,21 @@ The scripts use isolated Django databases. scripts/demo_verify.py defaults to no
 ### Regression run on 27 December
 
 Local revision 4bfe2bf passed all 210 Django tests in 310.038 seconds. Django system checks passed. Provider requests were blocked in the isolated suite and a transient SQLite lock was logged. The broker observations above came from separate authenticated probes. No frontend files changed. GitHub main was verified at 49757cf before and after the probes. The follow-up stays on the local review branch.
+
+## 2026-12-27 MT5 demo follow-up
+
+GitHub main and local main reached 625a34ca834da7a44c3d48a4676fbd5f278edb2e before verification. The operator opened an Exness USD demo. Native MT5 mode confirmed DEMO, zero positions and zero orders at preflight. [Exness account rules](https://get.exness.help/hc/en-us/articles/4408633634322-How-to-create-trading-accounts) exclude Standard Cent demos. Treat this session as USD-only evidence. Keep USC playback separate. No real-money orders or account switching are authorized for this round.
+
+### P0-13 demo execution and tracking correction
+
+SOLUSDm preflight returned 10017 (trade disabled). No SOL order was sent. BTCUSDm accepted a short comment but the Python bridge returned −2 for a 30-character comment before transmission. The app previously supplied 31 characters. The demo probe used 24. The adapter now emits at most 24, journals the exact value and preserves the old 31-character lookup for pre-existing intents. The full database idempotency key remains unchanged.
+
+One protected BTCUSDm buy was sent through the MT5 adapter on the confirmed USD demo after the operator enabled Algo Trading. A guard checked the server, account, native demo status, flat account, minimum volume and stop risk immediately before submission. Broker order_check returned zero. Requested and filled volume were 0.01 lot. Fill 49262.93, confirmed SL 49243.21, TP 49307.21, native post-fill stop risk $0.20 and margin $0.25. A deliberately unacknowledged in-memory journal intent recovered the correct ticket by comment, account, magic number and symbol. It stayed quarantined as unprotected until reconciliation, even though the independent readback confirmed both protective levels. The exact-ticket close filled at 49256.53. Broker history and the journal recorded a $0.06 demo loss and zero fees. Zero positions and zero orders remained.
+
+The probe used the real adapter and an isolated Django database with a guarded terminal binding. It did not restart a worker, simulate a network outage, trigger an emergency exit or cause a broker partial fill. Do not claim those scenarios as broker-proven. No real funds were involved.
+
+### P0-10 USD demo versus modeled USC
+
+Added the read-only --compare-usd-demo option to scripts/demo_verify.py. It requires the selected Trial10 USD demo and checks the 0.01 grid, nominal contract, native profit, margin and preflight on five symbols. It never sends orders. It also models the observed cent payout at scale 0.01. Record both stop and current-bid conversion results for USDJPY because Trial10 and the prior USC probe used different valuation bases. No live sizing or credentials changed. The native USD results cannot establish cent routing correctness.
+
+Tests passed for 28 cases across test_p0, test_mt5_risk_safety and test_phase3_mt5_adapter. The first extended recovery test omitted prior positions from its mocked terminal, creating a false history lookup. The corrected fixture retains all active positions across recovery attempts. Legacy and current comment formats both pass. Read-only order_check returned error −2 for 31 characters and zero for 24. Keep the exact broker comment in each journal entry when changing formats in future.

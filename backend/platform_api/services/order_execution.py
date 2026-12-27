@@ -176,7 +176,7 @@ class OrderExecutionService:
         if edge_review is not None and broker != "mt5":
             return {"success": False, "error": "Trial requires MT5."}
         if broker == "mt5":
-            from .mt5_client import get_mt5_client, normalise_mt5_volume
+            from .mt5_client import get_mt5_client, normalise_mt5_volume, mt5_intent_comment
             mt5_client = get_mt5_client()
             try:
                 info = mt5_client.instrument(disp_sym)
@@ -267,6 +267,7 @@ class OrderExecutionService:
                          timeframe=signal.timeframe)
         if broker == "mt5":
             audit.update(contract_size=contract, account=mt5_overview.get("accountNumber"),
+                         broker_comment=mt5_intent_comment(key),
                          broker_symbol=info.name, lots=vol)
         if TradeLog.objects.filter(status__in=["intent", "submitting", "uncertain", "unprotected", "partial", "closing", "accepted", "submitted"]).exists():
             return {"success": False, "error": "Reconcile outstanding orders before opening exposure"}
@@ -289,7 +290,7 @@ class OrderExecutionService:
                 volume=vol,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
-                comment=key[:31],
+                comment=mt5_intent_comment(key),
                 max_risk_pct=min(float(risk_rules.get("max_risk_pct", 2.0)), assessment["max_risk_pct"]),
                 require_stop_loss=bool(risk_rules.get("require_stop_loss", True)),
                 min_rr_ratio=float(risk_rules.get("min_rr_ratio", 0.0)),
@@ -686,7 +687,9 @@ class OrderExecutionService:
             if audit.get("account") and overview.get("accountNumber") != audit["account"]:
                 continue
             if trade.intent_key and not trade.alpaca_order_id and trade.mode == active_mt5_mode:
-                matches = [p for p in positions if getattr(p, "comment", "") == trade.intent_key[:31]
+                # Older clients sent up to 31 characters. Preserve their exact match.
+                comment = audit.get("broker_comment") or trade.intent_key[:31]
+                matches = [p for p in positions if getattr(p, "comment", "") == comment
                            and p.symbol == audit.get("broker_symbol") and getattr(p, "magic", 0) == 100200]
                 if len(matches) != 1:
                     continue

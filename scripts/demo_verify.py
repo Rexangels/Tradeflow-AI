@@ -74,6 +74,73 @@ def terminal():
         mt.shutdown()
 
 
+def compare_demo():
+    """Read-only broker reference. USC values are a model, never routed."""
+    import MetaTrader5 as mt
+    import time
+    from platform_api.services.fills import conversion, effective_contract_size
+    from platform_api.services.mt5_client import normalise_mt5_volume, mt5_intent_comment
+    if not mt.initialize(r"C:\Program Files\MetaTrader 5\terminal64.exe", timeout=8000):
+        raise RuntimeError("Open the desktop MT5 demo first")
+    added = []
+    def quote(name):
+        spec = mt.symbol_info(name)
+        if not spec:
+            raise RuntimeError(f"Missing {name}")
+        if not spec.visible:
+            if not mt.symbol_select(name, True):
+                raise RuntimeError(f"Cannot subscribe to {name}")
+            added.append(name)
+        for _ in range(20):
+            tick = mt.symbol_info_tick(name)
+            if tick and tick.ask > 0:
+                return spec, tick
+            time.sleep(.25)
+        raise RuntimeError(f"No quote for {name}")
+
+    try:
+        account = mt.account_info()
+        if (not account or account.trade_mode != mt.ACCOUNT_TRADE_MODE_DEMO or account.currency != "USD"
+                or account.server != "Exness-MT5Trial10" or not mt.terminal_info().connected):
+            raise RuntimeError("Expected connected Exness-MT5Trial10 USD demo")
+        for pair, nominal in (("EURUSD",100000), ("USDJPY",100000), ("EURGBP",100000),
+                              ("XAUUSD",100), ("BTCUSD",1)):
+            name = pair+"m"
+            info, tick = quote(name)
+            if (info.trade_contract_size, info.volume_min, info.volume_step) != (nominal, .01, .01):
+                raise RuntimeError(f"Unexpected contract for {name}")
+            lots = normalise_mt5_volume(.019, info)
+            if lots != .01:
+                raise RuntimeError("Volume step mismatch")
+            rates = {"GBPUSD": quote("GBPUSDm")[1].ask} if pair == "EURGBP" else {}
+            entry = tick.ask
+            stop = round(entry*.99, info.digits)
+            target = round(entry*1.022, info.digits)
+            native = mt.order_calc_profit(mt.ORDER_TYPE_BUY, name, lots, entry, stop)
+            margin = mt.order_calc_margin(mt.ORDER_TYPE_BUY, name, lots, entry)
+            simulated = effective_contract_size(dict(contractSize=nominal, payoutScale=.01))
+            cents = simulated * lots * (stop-entry) * conversion(pair, stop, {"conversionRates":rates}, "USC")
+            # Trial10 values a hypothetical USDJPY loss at the current bid.
+            # Preserve the historical stop-rate calculation independently.
+            basis = tick.bid if pair == "USDJPY" else stop
+            reference = simulated * lots * (stop-entry) * conversion(pair, basis, {"conversionRates":rates}, "USC")
+            check = mt.order_check(dict(action=mt.TRADE_ACTION_DEAL, symbol=name, type=mt.ORDER_TYPE_BUY,
+                volume=lots, price=entry, sl=stop, tp=target, type_filling=mt.ORDER_FILLING_IOC,
+                comment=mt5_intent_comment("a"*40)))
+            print(json.dumps(dict(pair=pair, lots=lots, entry=entry, stop=stop, demo_usd=native,
+                stop_basis_usc=round(cents,5), trial_basis_usc=round(reference,5), demo_margin=margin, check=check.retcode if check else None)))
+            if not check or check.retcode != 0 or not margin or margin <= 0:
+                print(name, "incomplete preflight or margin")
+            if native is None or abs(reference-native) > .011:
+                raise RuntimeError(f"Currency calculation mismatch for {name}")
+        print("demo positions",mt.positions_total(),"orders",mt.orders_total())
+    finally:
+        for name in reversed(added):
+            if not mt.symbol_select(name, False):
+                print("Could not restore symbol visibility", name)
+        mt.shutdown()
+
+
 def isolated_database():
     import django
     from django.conf import settings
@@ -170,9 +237,11 @@ def paper(stage=False):
 
 if __name__ == "__main__":
     isolated_database()
-    if sys.argv[1:] == ["--mt5"]:
+    if sys.argv[1:] == ["--compare-usd-demo"]:
+        compare_demo()
+    elif sys.argv[1:] == ["--mt5"]:
         terminal()
     elif sys.argv[1:] in (["--paper"], ["--paper-cancel-test"]):
         paper(sys.argv[1]=="--paper-cancel-test")
     else:
-        raise SystemExit("Choose --paper, --paper-cancel-test or --mt5")
+        raise SystemExit("Choose --paper, --paper-cancel-test, --mt5 or --compare-usd-demo")
