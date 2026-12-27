@@ -38,11 +38,15 @@ class Command(BaseCommand):
         from platform_api.services.session_filter import SessionFilterService
         from platform_api.services.trade_monitor import TradeMonitorService
 
-        # 0. Reconcile any broker-closed MT5 trades first so daily-loss circuit breaker is accurate
-        try:
-            OrderExecutionService.sync_closed_mt5_trade_logs()
-        except Exception:
-            pass
+        # A failed broker snapshot must not authorize an automatic entry.
+        if OrderExecutionService.get_active_broker() == "mt5":
+            try:
+                report = OrderExecutionService.sync_closed_mt5_trade_logs()
+            except Exception:
+                report = {}
+            if options.get("auto_trade") and not report.get("complete"):
+                options["auto_trade"] = False
+                self.stderr.write("MT5 reconciliation unavailable. Entries paused.")
 
         # 0b. Protect any open trades that have reached unified breakeven trigger R with spread-covered Breakeven stop
         be_report = TradeMonitorService.auto_manage_open_positions()

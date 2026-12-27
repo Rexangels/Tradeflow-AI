@@ -14,7 +14,7 @@ Anti-overfitting discipline:
 
 from __future__ import annotations
 
-from .fills import bracket, conversion, base_units
+from .fills import bracket, conversion, base_units, bar_costs, carry_cost, track_excursion, midpoint_bar
 from hashlib import sha256
 import json
 from datetime import datetime, timezone as dt_timezone
@@ -278,7 +278,7 @@ def _playbook_signal_at(playbook_id: str, feat: dict[str, Any], i: int, session_
 
 
 def qualified(stats):
-    return (stats["totalTrades"] >= 40 and stats["losses"] > 0 and stats["expectancy"] > 0
+    return (not stats.get("signalErrors") and stats["totalTrades"] >= 40 and stats["losses"] > 0 and stats["expectancy"] > 0
             and stats["profitFactor"] >= 1.25 and stats["maxDrawdownPct"] <= 15)
 
 
@@ -295,6 +295,8 @@ def simulate_playbook_fast(
     rr_mult: float = 2.0,
     breakeven_at_1r: bool = True,
     session_filter: str = "london_ny",
+    position_size_fraction: float = .95,
+    instrument_contract: dict | None = None,
 ) -> dict[str, Any]:
     """O(N) simulation over feat[start_idx:end_idx] with spread, slippage, SL-first intrabar exits."""
     spec = feat["spec"]
@@ -303,7 +305,7 @@ def simulate_playbook_fast(
     is_crypto = spec["is_crypto"]
     fee_rate = 0.001 if is_crypto else 0.0
     slip_rate = 0.0005 if is_crypto else 0.0001
-    spread_pips = float(FOREX_SPREADS_PIPS.get(norm, 1.4))
+    spread_pips = float(FOREX_SPREADS_PIPS.get(norm, 1.2))
     half_spread = (spread_pips / 2.0) if is_crypto else (spread_pips * spec["pip_size"]) / 2.0
 
     # Range mean-reversion uses slightly tighter 1.5R target toward the mean
@@ -316,6 +318,11 @@ def simulate_playbook_fast(
     profits: list[float] = []
     traded_asian_days: set[tuple[Any, str]] = set()
 
+    if not 0 < position_size_fraction <= 1:
+        raise ValueError("Invalid capital allocation")
+    defaults = half_spread, slip_rate, fee_rate
+    signal_errors = 0
+    terminal_exits = 0
     begin = max(55, start_idx)
     stop_i = min(feat["n"] - 1, end_idx)
 
@@ -327,9 +334,19 @@ def simulate_playbook_fast(
         exe_close = feat["closes"][exe_idx]
 
         bar = feat["bars"][exe_idx]
+        half_spread, slip_rate, fee_rate = bar_costs(bar, *defaults)
+        if bar.get("priceBasis") == "bid":
+            bar = midpoint_bar(bar, half_spread)
+            exe_open, exe_high, exe_low, exe_close = (bar[k] for k in ("open", "high", "low", "close"))
+        if pos:
+            pos["financing"] += carry_cost(bar, pos["side"], pos["qty"])
         # 1. Check new signal on completed bar sig_idx -> enter at exe_open
         if pos is None and cash > 0:
-            side = _playbook_signal_at(playbook_id, feat, sig_idx, session_filter)
+            try:
+                side = _playbook_signal_at(playbook_id, feat, sig_idx, session_filter)
+            except (ArithmeticError, ValueError, IndexError):
+                signal_errors += 1
+                side = None
             if side is not None:
                 if playbook_id == "london_session_breakout":
                     day_key = (feat["days"][sig_idx], side)
@@ -352,7 +369,7 @@ def simulate_playbook_fast(
                     if entry_px > 0:
                         risk_budget = cash * risk_pct
                         rate = conversion(norm, entry_px, bar, account)
-                        qty = base_units(risk_budget, cash * (2 if is_crypto else 50), entry_px, sl_dist, rate)
+                        qty = base_units(risk_budget, cash * position_size_fraction, entry_px, sl_dist, rate, instrument_contract)
                         if qty > 0:
                             entry_fee = qty * entry_px * fee_rate * rate
                             sl = entry_px - sl_dist if side == "buy" else entry_px + sl_dist
@@ -365,23 +382,23 @@ def simulate_playbook_fast(
                                 "tp": tp,
                                 "sl_dist": sl_dist,
                                 "entry_fee": entry_fee,
-                                "mfe": 0.0,
+                                "mfe": 0.0, "financing": 0.0,
                                 "be_moved": False,
                             }
 
         # 2. Manage open position (SL-first intrabar ordering)
         if pos is not None:
-            move = exe_high - pos["entry"] if pos["side"] == "buy" else pos["entry"] - exe_low
-            pos["mfe"] = max(pos["mfe"], move)
             exited_px, _ = bracket(pos, exe_open, exe_high, exe_low, half_spread, slip_rate)
+            track_excursion(pos, bar, exited_px)
             if exited_px is None and sig_idx == stop_i - 1:
+                terminal_exits += 1
                 direction = 1 if pos["side"] == "buy" else -1
                 exited_px = exe_close - direction * (half_spread + exe_close * slip_rate)
             if exited_px is not None:
                 qty = pos["qty"]
                 gross = (exited_px - pos["entry"]) * qty if pos["side"] == "buy" else (pos["entry"] - exited_px) * qty
                 exit_fee = abs(qty * exited_px) * fee_rate
-                net = (gross - exit_fee) * conversion(norm, exited_px, bar, account) - pos["entry_fee"]
+                net = (gross - exit_fee) * conversion(norm, exited_px, bar, account) - pos["entry_fee"] - pos["financing"]
                 cash += net
                 profits.append(net)
                 pos = None
@@ -396,7 +413,7 @@ def simulate_playbook_fast(
         eq = cash
         if pos is not None:
             sign = 1 if pos["side"] == "buy" else -1
-            eq += sign * (exe_close - pos["entry"]) * pos["qty"] * conversion(norm, exe_close, bar, account) - pos["entry_fee"]
+            eq += sign * (exe_close - pos["entry"]) * pos["qty"] * conversion(norm, exe_close, bar, account) - pos["entry_fee"] - pos["financing"]
         peak = max(peak, eq)
         if peak > 0:
             max_dd = max(max_dd, ((peak - eq) / peak) * 100.0)
@@ -413,6 +430,8 @@ def simulate_playbook_fast(
     win_rate = (len(wins) / total_trades) * 100.0 if total_trades > 0 else 0.0
 
     return {
+        "signalErrors": signal_errors,
+        "terminalExits": terminal_exits,
         "totalTrades": total_trades,
         "wins": len(wins),
         "losses": len(losses),

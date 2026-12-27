@@ -27,7 +27,7 @@ class MultiTimeframeService:
     """
 
     @classmethod
-    def analyze_top_down(cls, symbol: str, mode: str = "swing") -> dict[str, Any]:
+    def analyze_top_down(cls, symbol: str, mode: str = "swing", *, completed=None, quote=None) -> dict[str, Any]:
         mode = mode.lower().strip()
         if mode not in ("swing", "intraday"):
             mode = "swing"
@@ -36,16 +36,26 @@ class MultiTimeframeService:
         norm_sym = normalize_symbol(symbol)
 
         # ── Always fetch all three timeframes (used for context in both modes) ──
-        h4_analysis = analyze_forex_confluence(disp_sym, timeframe="4h")
+        def analyze(interval):
+            if completed is None:
+                return analyze_forex_confluence(disp_sym, timeframe=interval)
+            if mode != "swing" or quote is None:
+                raise ValueError("Historical swing decisions require a recorded execution quote")
+            return analyze_forex_confluence(disp_sym, timeframe=interval,
+                                             candles=completed[interval][-300:], replay=True)
+
+        h4_analysis = analyze("4h")
         h4_direction = h4_analysis["direction"]
         h4_indicators = h4_analysis["indicators"]
-        h4_price = h4_analysis["current_price"]
+        # The live quote is for execution. Do not let it repaint completed H4 bias.
+        closed_h4 = h4_analysis.get("candles_series")
+        h4_price = float(closed_h4[-1]["close"]) if closed_h4 else h4_analysis["current_price"]
 
-        h1_analysis = analyze_forex_confluence(disp_sym, timeframe="1h")
+        h1_analysis = analyze("1h")
         h1_direction = h1_analysis["direction"]
         h1_indicators = h1_analysis["indicators"]
 
-        m15_analysis = analyze_forex_confluence(disp_sym, timeframe="15m")
+        m15_analysis = analyze("15m")
         m15_direction = m15_analysis["direction"]
         m15_indicators = m15_analysis["indicators"]
 
@@ -101,7 +111,7 @@ class MultiTimeframeService:
                 h1_direction, h1_indicators, h1_analysis,
                 m15_direction, m15_indicators, m15_analysis,
                 h4_indicators, h4_price, h4_analysis,
-                regime_info=regime_info,
+                regime_info=regime_info, quote=quote,
             )
 
         if mode == "swing" and result["is_aligned"]:
@@ -136,7 +146,7 @@ class MultiTimeframeService:
         h1_direction, h1_indicators, h1_analysis,
         m15_direction, m15_indicators, m15_analysis,
         h4_indicators, h4_price, h4_analysis,
-        regime_info: dict | None = None,
+        regime_info: dict | None = None, quote=None,
     ) -> dict[str, Any]:
         # Canonical rule from trend_breakout module (single source of truth).
         from .trend_breakout import evaluate_swing_alignment
@@ -192,7 +202,7 @@ class MultiTimeframeService:
 
         entry_price, sl, tp, rr_ratio = cls._build_execution(
             norm_sym, disp_sym, is_aligned, suggested_side, m15_indicators, m15_analysis,
-            h1_indicators=h1_indicators, mode="swing",
+            h1_indicators=h1_indicators, mode="swing", quote=quote,
         )
 
         return {
@@ -431,14 +441,15 @@ class MultiTimeframeService:
         is_aligned: bool, suggested_side: str | None,
         m15_indicators: dict, m15_analysis: dict,
         h1_indicators: dict | None = None,
-        mode: str = "swing",
+        mode: str = "swing", quote=None,
     ) -> tuple:
         """Returns (entry_price, stop_loss, take_profit, rr_ratio) anchored to H1 ATR + M15 swing structure."""
         if not (is_aligned and suggested_side):
             return None, None, None, 0.0
 
         from .market_data import get_forex_quote
-        quote = get_forex_quote(disp_sym)
+        if quote is None:
+            quote = get_forex_quote(disp_sym)
         from .trend_breakout import execution_levels
         return execution_levels(norm_sym, suggested_side, m15_indicators, m15_analysis,
                                 h1_indicators, mode, quote)

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone as utc_timezone
 from math import sqrt, isfinite
 from uuid import uuid4
 
 from django.utils import timezone
 
-from .fills import bracket, conversion, base_units
+from .fills import bracket, conversion, base_units, bar_costs, carry_cost, track_excursion, midpoint_bar
 from .indicators import calculate_bollinger_bands, calculate_ema, calculate_rsi
 from .model_analysis import analyze_model
 from .market_data import SYNTHETIC_SOURCE, candle_data_source
@@ -62,6 +62,7 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
         "positionSizeFraction": raw_settings.get("positionSizeFraction", 0.95),
         # Realistic-execution extensions (all optional, backward compatible).
         "spreadPips": raw_settings.get("spreadPips"),
+        "sessionOffsetMinutes": raw_settings.get("sessionOffsetMinutes", 0),
         "riskPct": raw_settings.get("riskPct", 0.01),
         "atrStopMultiplier": raw_settings.get("atrStopMultiplier", 1.5),
         "rewardRiskMultiple": raw_settings.get("rewardRiskMultiple", 2.0),
@@ -112,6 +113,10 @@ def run_backtest(payload: dict, candles: list[dict]) -> dict:
         warnings.append("No trades executed: strategy produced no aligned signals in this window.")
     if use_trend and result.get("regimeStats"):
         rs = result["regimeStats"]
+        if rs.get("signalErrors"):
+            warnings.append(f"{rs['signalErrors']} signal evaluations failed. Results are exploratory only.")
+        if rs["parityMode"] == "single_tf_proxy":
+            warnings.append("Single-timeframe research proxy. The swing scanner requires completed M15, H1 and H4 history.")
         warnings.append(
             f"Regime gate: {rs.get('trendingBars',0)} trending bars, {rs.get('rangeBars',0)} range/chop bars blocked, "
             f"{rs.get('blockedByRegime',0)} signals vetoed by consolidation."
@@ -177,6 +182,8 @@ def validate_candles(candles: list[dict]) -> list[dict]:
                 "close": close_price,
                 "volume": volume,
                 "conversionRates": candle.get("conversionRates", {}),
+                **{key: candle[key] for key in ("priceBasis", "spreadPrice", "slippageRate", "feeRate",
+                   "longFinancingPerUnit", "shortFinancingPerUnit") if key in candle},
             }
         )
         previous_time = timestamp
@@ -208,22 +215,32 @@ def _simulate_backtest(symbol: str, timeframe: str, agent: dict, settings: dict,
     strategies = [strategy for strategy in agent["strategies"] if strategy["enabled"]]
     bars_in_market = 0
 
-    for index in range(max(30, settings.get("_scoreFrom", 0)), len(candles)):
-        candle = candles[index]
+    financing = 0.0
+    default_spread = _spread_half_cost(symbol, candles[0]["close"], settings.get("spreadPips"))
+    for index in range(max(30, settings.get("_scoreFrom", 0) - 1), len(candles) - 1):
+        candle = candles[index + 1]
+        spread, slip, fee = bar_costs(candle, default_spread, settings["slippageRate"], settings["feeRate"])
+        candle = midpoint_bar(candle, spread)
+        if quantity_held:
+            cost = carry_cost(candle, "long", quantity_held)
+            cash -= cost
+            financing += cost
         buy_signal = _should_buy(index, candles, strategies, ema_fast, ema_slow, rsi, lower_band)
         sell_signal = _should_sell(index, candles, strategies, ema_fast, ema_slow, rsi, upper_band)
 
+        exit_pending = sell_signal and quantity_held > 0
         if buy_signal and quantity_held == 0:
             deployable_capital = cash * settings["positionSizeFraction"]
-            execution_price = candle["close"] * (1 + settings["slippageRate"])
+            execution_price = candle["open"] * (1 + slip) + spread
             quantity = deployable_capital / execution_price
             notional = quantity * execution_price
-            fee_paid = notional * settings["feeRate"]
+            fee_paid = notional * fee
 
             if quantity > 0 and cash >= notional + fee_paid:
                 cash -= notional + fee_paid
                 quantity_held = quantity
                 entry_price = execution_price
+                financing = 0.0
                 entry_fee = fee_paid
                 trades.append(
                     {
@@ -238,12 +255,16 @@ def _simulate_backtest(symbol: str, timeframe: str, agent: dict, settings: dict,
                     }
                 )
 
-        elif sell_signal and quantity_held > 0:
-            execution_price = candle["close"] * (1 - settings["slippageRate"])
+        if quantity_held > 0 and not exit_pending:
+            bars_in_market += 1
+        terminal = index == len(candles) - 2
+        if quantity_held > 0 and (exit_pending or terminal):
+            at_open = exit_pending
+            execution_price = candle["open" if at_open else "close"] * (1 - slip) - spread
             notional = quantity_held * execution_price
-            fee_paid = notional * settings["feeRate"]
+            fee_paid = notional * fee
             gross_profit = (execution_price - entry_price) * quantity_held
-            net_profit = gross_profit - fee_paid - entry_fee
+            net_profit = gross_profit - fee_paid - entry_fee - financing
 
             cash += notional - fee_paid
             trades.append(
@@ -256,15 +277,13 @@ def _simulate_backtest(symbol: str, timeframe: str, agent: dict, settings: dict,
                     "notional": _round(notional),
                     "feePaid": _round(fee_paid),
                     "profit": _round(net_profit),
-                    "reason": "Strategy exit conditions met.",
+                    "financing": financing,
+                    "reason": "Strategy exit at next open." if at_open else "Terminal liquidation.",
                 }
             )
             quantity_held = 0
             entry_price = 0
             entry_fee = 0
-
-        if quantity_held > 0:
-            bars_in_market += 1
 
         equity_curve.append(
             {
@@ -334,25 +353,48 @@ def _spread_half_cost(symbol: str, reference_price: float, spread_pips_override=
     return (sp * spec["pip_size"]) / 2.0
 
 
-def _resample_higher_timeframe(candles: list[dict], factor: int = 4) -> list[dict]:
-    """Aggregate completed lower-timeframe bars into higher-timeframe bars (e.g. 4x = 15m->1h or 1h->4h) with zero lookahead."""
-    if factor <= 1 or len(candles) < factor:
-        return candles
-    usable = (len(candles) // factor) * factor
-    if usable < factor:
-        return []
-    out: list[dict] = []
-    for i in range(0, usable, factor):
-        chunk = candles[i : i + factor]
-        out.append({
-            "time": chunk[-1]["time"],
-            "open": float(chunk[0]["open"]),
-            "high": max(float(c["high"]) for c in chunk),
-            "low": min(float(c["low"]) for c in chunk),
-            "close": float(chunk[-1]["close"]),
-            "volume": sum(float(c.get("volume", 0.0)) for c in chunk),
-        })
-    return out
+def _completed_groups(candles, factor, timeframe, offset_minutes=0):
+    """Yield the last component index and aggregate for intact venue-clock buckets."""
+    seconds = 31536000 // TRADING_PERIODS_PER_YEAR[timeframe]
+    chunk = []
+    for index, bar in enumerate(candles):
+        dt = trade_timestamp(str(bar["time"]))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=utc_timezone.utc)
+        tick = dt.timestamp() - offset_minutes * 60
+        slot = tick % (seconds * factor)
+        if slot == 0:
+            chunk = []
+            start = tick
+        elif not chunk or tick != start + len(chunk) * seconds:
+            chunk = []
+            continue
+        chunk.append(bar)
+        if len(chunk) == factor:
+            yield index, dict(time=chunk[0]["time"], open=chunk[0]["open"], close=bar["close"],
+                              high=max(c["high"] for c in chunk), low=min(c["low"] for c in chunk),
+                              volume=sum(c.get("volume", 0) for c in chunk))
+            chunk = []
+
+
+def _resample_higher_timeframe(candles, factor=4, timeframe="15m", offset_minutes=0):
+    return [bar for _, bar in _completed_groups(candles, factor, timeframe, offset_minutes)]
+
+
+def _swing_signal(symbol, history, h1, h4, opening, half_spread):
+    from .multi_timeframe import MultiTimeframeService
+
+    if len(h4) < 20:
+        return {"side": None, "regime": "warming_up"}
+    decision = MultiTimeframeService.analyze_top_down(
+        symbol, completed={"4h": h4, "1h": h1, "15m": history},
+        quote={"bid": opening - half_spread, "ask": opening + half_spread})
+    side = decision["suggested_side"] if decision.get("entry_review", {}).get("eligible") else None
+    return dict(side=side, regime=decision["regime"], macro_bias=decision["macro_bias_4h"],
+                direction=decision["m15"]["direction"], confidence=decision["m15"]["confidence_pct"] / 100,
+                trigger_type=decision["m15"]["trigger_type"],
+                atr_distance=abs(decision["entry_price"] - decision["stop_loss"]) if side else 0,
+                stop=decision["stop_loss"], target=decision["take_profit"])
 
 
 def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings: dict, candles: list[dict]) -> dict:
@@ -401,58 +443,39 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
         raise ValueError("USC simulation requires a verified instrumentContract.payoutScale")
     warmup = max(warmup, settings.get("_scoreFrom", 0) - 1)
 
-    # Decide whether we have enough completed bars to run true live-parity MTF resampling:
-    # - On 15m candles with >= 400 bars: resample 4x -> H1 and 16x -> H4 and run evaluate_trend_breakout + classify_regime.
-    # - Otherwise: run single_timeframe_signal + 4x HTF contra-veto proxy.
+    # Freeze the engine choice across walk-forward windows. No proxy trades during MTF warmup.
     use_true_mtf = timeframe == "15m" and settings.get("_mtf", len(candles) >= 400)
     parity_mode = "mtf_h4_h1_m15" if use_true_mtf else "single_tf_proxy"
     opposite_signal_exit = bool(settings.get("oppositeSignalExit", False))
 
+    offset = int(settings.get("sessionOffsetMinutes", 0))
+    groups = {factor: dict(_completed_groups(candles, factor, timeframe, offset))
+              for factor in ((4, 16) if use_true_mtf else (4,))}
+    completed = {factor: [bar for i, bar in series.items() if i < warmup]
+                 for factor, series in groups.items()}
+    defaults = half_spread, slip, fee_rate
+    signal_errors = 0
     for sig_idx in range(warmup, len(candles) - 1):
         exe_bar = candles[sig_idx + 1]
+        half_spread, slip, fee_rate = bar_costs(exe_bar, *defaults)
+        exe_bar = midpoint_bar(exe_bar, half_spread)
+        if position:
+            charge = carry_cost(exe_bar, position["side"], position["qty"])
+            cash -= charge
+            position["financing"] += charge
         history = candles[: sig_idx + 1]
-        # Pure signal on completed bars only (no lookahead into exe_bar).
+        for factor, series in groups.items():
+            if sig_idx in series:
+                completed[factor].append(series[sig_idx])
         try:
-            if use_true_mtf and len(history) >= 320:
-                from .regime import classify_regime
-                from .trend_breakout import (
-                    _calculate_atr as _tb_atr,
-                    _calculate_ema as _tb_ema,
-                    evaluate_trend_breakout,
-                )
-
-                h1_bars = _resample_higher_timeframe(history, factor=4)
-                h4_bars = _resample_higher_timeframe(history, factor=16)
-                mtf_eval = evaluate_trend_breakout(norm_sym, h4_bars, h1_bars, history)
-                h4_closes = [float(c["close"]) for c in h4_bars]
-                h4_e50 = _tb_ema(h4_closes, 50)
-                h4_atr_raw = _tb_atr(h4_bars, 14)
-                h4_atr_series = [v for v in h4_atr_raw if v == v]
-                reg = classify_regime(
-                    ema20=mtf_eval["h4"]["indicators"]["ema20"],
-                    ema50=mtf_eval["h4"]["indicators"]["ema50"],
-                    ema200=mtf_eval["h4"]["indicators"]["ema200"],
-                    price=mtf_eval["h4"]["price"],
-                    atr=mtf_eval["h4"]["atr"],
-                    atr_series=h4_atr_series,
-                    ema50_series=h4_e50,
-                    pip_size=spec["pip_size"],
-                )
-                regime_name = reg["regime"]
-                allowed_side = mtf_eval["side"] if (mtf_eval["is_aligned"] and regime_name == "trending") else None
-                sig = {
-                    "direction": mtf_eval["m15"]["direction"],
-                    "side": allowed_side,
-                    "confidence": mtf_eval["m15"]["confidence"],
-                    "macro_bias": mtf_eval["macro_bias_4h"],
-                    "regime": regime_name,
-                    "atr_distance": mtf_eval["m15"]["atr_distance"],
-                    "trigger_type": mtf_eval["m15"].get("trigger_type", "none"),
-                }
+            if use_true_mtf:
+                sig = _swing_signal(norm_sym, history, completed[4], completed[16],
+                                    float(exe_bar["open"]), half_spread)
             else:
                 sig = single_timeframe_signal(history, symbol=norm_sym, include_votes=False)
                 sig.setdefault("trigger_type", "trend_momentum")
         except Exception:
+            signal_errors += 1
             sig = {"side": None, "regime": "unknown"}
         if sig["regime"] == "trending":
             trending_bars += 1
@@ -477,7 +500,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             if not use_true_mtf and side is not None and len(history) >= 80:
                 from .trend_breakout import _calculate_ema as _htf_ema, h4_bias as _htf_bias
 
-                htf_bars = _resample_higher_timeframe(history, factor=4)
+                htf_bars = completed[4]
                 if len(htf_bars) >= 20:
                     htf_closes = [c["close"] for c in htf_bars]
                     htf_e50 = _htf_ema(htf_closes, min(50, max(2, len(htf_closes) - 1)))[-1]
@@ -511,6 +534,13 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                 entry_px = exe_open - half_spread - exe_open * slip
                 sl = entry_px + atr_dist
                 tp = entry_px - atr_dist * rr_mult
+            if use_true_mtf and atr_mult == 1.5 and rr_mult == 2.0:
+                sl, tp = sig["stop"], sig["target"]
+                direction = 1 if side == "buy" else -1
+                atr_dist = direction * (entry_px - sl)
+                if atr_dist <= 0 or direction * (tp - entry_px) <= 0:
+                    equity_curve.append({"time": exe_bar["time"], "value": _round(cash)})
+                    continue
             if entry_px <= 0:
                 equity_curve.append({"time": exe_bar["time"], "value": _round(cash)})
                 continue
@@ -536,6 +566,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                 "notional": notional,
                 "entry_time": exe_bar["time"],
                 "trigger_type": sig.get("trigger_type", "trend_momentum"),
+                "financing": 0.0,
                 "mfe": 0.0,
                 "mae": 0.0,
             }
@@ -543,6 +574,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                 {
                     "id": str(uuid4()),
                     "type": entry_type,
+                    "signalTime": history[-1]["time"], "stopLoss": sl, "takeProfit": tp,
                     "price": _round(entry_px),
                     "time": exe_bar["time"],
                     "quantity": _round(qty, 8),
@@ -553,18 +585,12 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             )
         # 2) Manage open position on execution bar (SL-first, then TP).
         if position is not None:
-            # Track excursion before exit checks (intrabar high/low).
-            if position["side"] == "long":
-                position["mfe"] = max(position.get("mfe", 0.0), exe_high - position["entry"])
-                position["mae"] = min(position.get("mae", 0.0), exe_low - position["entry"])
-            else:
-                position["mfe"] = max(position.get("mfe", 0.0), position["entry"] - exe_low)
-                position["mae"] = min(position.get("mae", 0.0), position["entry"] - exe_high)
             opposite = opposite_signal_exit and (
                 (position["side"] == "long" and sig.get("side") == "sell")
                 or (position["side"] == "short" and sig.get("side") == "buy")
             )
             exited, exit_reason = bracket(position, exe_open, exe_high, exe_low, half_spread, slip, opposite)
+            track_excursion(position, exe_bar, exited)
             if exited is not None:
                 qty = position["qty"]
                 entry = position["entry"]
@@ -580,7 +606,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                     # CFD short: cash was never spent; add net P&L minus fees.
                     cash = cash + gross - exit_fee
                     exit_type = "buy"
-                net = gross - exit_fee - position["entry_fee"]
+                net = gross - exit_fee - position["entry_fee"] - position["financing"]
                 sl_d = position.get("sl_dist") or abs(position["entry"] - position["sl"]) or 1.0
                 exit_trade = {
                     "id": str(uuid4()),
@@ -593,6 +619,8 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
                     "profit": _round(net),
                     "reason": f"{exit_reason} (trend-breakout-v1 {STRATEGY_VERSION})",
                     "triggerType": position.get("trigger_type", "unknown"),
+                    "financing": position["financing"],
+                    "mfeTime": position.get("mfeTime"), "maeTime": position.get("maeTime"),
                     "mfe": _round(position.get("mfe", 0.0)),
                     "mae": _round(position.get("mae", 0.0)),
                     "mfeR": _round(position.get("mfe", 0.0) / sl_d) if sl_d else 0,
@@ -621,7 +649,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
 
     # Close any open position at final close (realistic: market-on-close, with costs).
     if position is not None:
-        last = candles[-1]
+        last = midpoint_bar(candles[-1], half_spread)
         px = float(last["close"])
         qty = position["qty"]
         entry = position["entry"]
@@ -641,7 +669,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             gross = (entry - exited) * qty * rate
             cash = cash + gross - exit_fee
             exit_type = "buy"
-        net = gross - exit_fee - position["entry_fee"]
+        net = gross - exit_fee - position["entry_fee"] - position["financing"]
         sl_d = position.get("sl_dist") or abs(position["entry"] - position["sl"]) or 1.0
         exit_trade = {
             "id": str(uuid4()),
@@ -654,6 +682,8 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             "profit": _round(net),
             "reason": f"end of data (trend-breakout-v1 {STRATEGY_VERSION})",
             "triggerType": position.get("trigger_type", "unknown"),
+            "financing": position["financing"],
+            "mfeTime": position.get("mfeTime"), "maeTime": position.get("maeTime"),
             "mfe": _round(position.get("mfe", 0.0)),
             "mae": _round(position.get("mae", 0.0)),
             "mfeR": _round(position.get("mfe", 0.0) / sl_d) if sl_d else 0,
@@ -719,6 +749,7 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
             "blockedByRegime": blocked_by_regime,
             "strategyVersion": STRATEGY_VERSION,
             "parityMode": parity_mode,
+            "signalErrors": signal_errors,
         },
         "excursionStats": excursion,
         "triggerBreakdown": trigger_breakdown,
@@ -873,6 +904,8 @@ def _calculate_walk_forward(symbol: str, timeframe: str, agent: dict, settings: 
                 "testSharpeRatio": test_metrics["sharpeRatio"],
                 "testMaxDrawdownPct": test_metrics["maxDrawdownPct"],
                 "testTotalTrades": test_metrics["totalTrades"],
+                "signalErrors": sum(r.get("regimeStats", {}).get("signalErrors", 0)
+                                    for r in (train_result, test_result)),
                 "net": sum(t["profit"] for t in test_result["trades"] if "profit" in t),
             }
         )
@@ -890,12 +923,15 @@ def _calculate_walk_forward(symbol: str, timeframe: str, agent: dict, settings: 
     profitable_window_rate = _round((profitable_windows / len(windows)) * 100)
 
     warnings = []
+    failed_signals = sum(w["signalErrors"] for w in windows)
+    if failed_signals:
+        warnings.append(f"Walk-forward replay encountered {failed_signals} signal errors and cannot pass.")
     if len(windows) < 2:
         warnings.append("Walk-forward validation produced only one out-of-sample window.")
 
     return {
         "available": True,
-        "verdict": _walk_forward_verdict(average_test_excess, benchmark_beat_rate, profitable_window_rate, average_test_return, count, expectancy, len(windows)),
+        "verdict": "fail" if failed_signals else _walk_forward_verdict(average_test_excess, benchmark_beat_rate, profitable_window_rate, average_test_return, count, expectancy, len(windows)),
         "testTrades": count, "netExpectancy": expectancy,
         "trainCandlesPerWindow": train_size,
         "testCandlesPerWindow": test_size,

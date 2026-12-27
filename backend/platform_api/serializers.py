@@ -63,6 +63,7 @@ class BacktestSettingsSerializer(serializers.Serializer):
     startingBalance = serializers.FloatField(min_value=1, default=10000)
     feeRate = serializers.FloatField(min_value=0, max_value=0.02, default=0.001)
     slippageRate = serializers.FloatField(min_value=0, max_value=0.02, default=0.0005)
+    sessionOffsetMinutes = serializers.IntegerField(min_value=-840, max_value=840, default=0)
     positionSizeFraction = serializers.FloatField(min_value=0.05, max_value=1, default=0.95)
     spreadPips = serializers.FloatField(min_value=0, max_value=100, required=False)
     riskPct = serializers.FloatField(min_value=0.0005, max_value=0.05, default=0.01)

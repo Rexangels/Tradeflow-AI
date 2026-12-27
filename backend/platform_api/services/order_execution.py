@@ -660,13 +660,14 @@ class OrderExecutionService:
         ]
 
     @classmethod
-    def sync_closed_mt5_trade_logs(cls) -> dict[str, Any]:
+    def sync_closed_mt5_trade_logs(cls, *, client=None, scoped_rows=None) -> dict[str, Any]:
         """Reconcile MT5 SL/TP/manual closes that happened outside the app."""
         from datetime import timedelta
         from . import mt5_client as mt5_adapter
         from .mt5_client import MT5_AVAILABLE, get_mt5_client
 
-        client = get_mt5_client()
+        if client is None:
+            client = get_mt5_client()
         if not MT5_AVAILABLE or not client.is_connected():
             return {"connected": False, "synced": 0}
 
@@ -700,7 +701,8 @@ class OrderExecutionService:
         archived_orphans = 0
         stale_cutoff = timezone.now() - timedelta(hours=24)
 
-        for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"),
+        rows = scoped_rows if scoped_rows is not None else TradeLog.objects.all()
+        for trade in rows.filter(mode__in=("mt5_demo", "mt5_live"),
                                               status__in=["open", "closing", "unprotected", "submitting", "uncertain"]):
             audit = trade.execution_audit
             if audit.get("server") and overview.get("server") != audit["server"]:

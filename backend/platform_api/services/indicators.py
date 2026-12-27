@@ -110,7 +110,7 @@ def calculate_atr(candles: list[dict], period: int = 14) -> list[float]:
 
 
 def analyze_forex_confluence(
-    symbol: str, timeframe: str = "1h", candles: Optional[list[dict]] = None
+    symbol: str, timeframe: str = "1h", candles: Optional[list[dict]] = None, *, replay=False
 ) -> dict[str, Any]:
     """
     Live-scanner wrapper around the canonical trend/breakout module.
@@ -122,11 +122,13 @@ def analyze_forex_confluence(
     norm_sym = normalize_symbol(symbol)
     disp_sym = format_display_symbol(symbol)
 
-    if candles is None or len(candles) < 30:
+    if replay and not candles:
+        raise ValueError("Replay requires completed bars")
+    if not replay and (candles is None or len(candles) < 30):
         candles = get_candles(norm_sym, timeframe=timeframe, limit=300)
 
     closes = [float(c["close"]) for c in candles]
-    live_px = latest_price(norm_sym)
+    live_px = None if replay else latest_price(norm_sym)
     close_px = closes[-1]
     curr_price = float(live_px) if live_px else close_px
 

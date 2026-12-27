@@ -204,17 +204,25 @@ def _fetch_mt5_bars(symbol: str, timeframe: str, limit: int, include_forming: bo
         if rates is None or len(rates) == 0:
             return []
         candles = []
+        info = mt5.symbol_info(actual) if hasattr(mt5, "symbol_info") else None
+        point = float(getattr(info, "point", 0) or 0)
+        bid_chart = getattr(info, "chart_mode", None) == getattr(mt5, "SYMBOL_CHART_MODE_BID", 0)
+        previous_spread = None
         for r in rates:
             dt = datetime.fromtimestamp(r[0], tz=dt_timezone.utc).isoformat()
             candles.append({
                 "time": dt,
                 "timestamp": int(r[0]),
+                **({"priceBasis": "bid"} if bid_chart else {}),
+                **({"spreadPrice": previous_spread} if previous_spread is not None else {}),
                 "open": float(r[1]),
                 "high": float(r[2]),
                 "low": float(r[3]),
                 "close": float(r[4]),
                 "volume": int(r[5]),
             })
+            # A completed bar's reported spread is only available to the next open.
+            previous_spread = int(r[6]) * point if len(r) > 6 and point > 0 and int(r[6]) > 0 else None
         return _with_source(candles, "mt5")
     except Exception:
         return []

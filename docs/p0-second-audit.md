@@ -246,3 +246,25 @@ Removed the fabricated event schedule. Reject empty or malformed provider payloa
 `scripts/verify_calendar_outage.py` passed across four independent WSGI starts. A local TCP feed gave clear status for an event outside the window. Stopping the listener produced connection refusal and blocked entries with both stale and empty caches. Restoring it cleared the shield. This verifies the calendar provider boundary only.
 
 The full Django run passed 216 tests. A separate 41-test focused run passed after the final calendar API change, including its additional outage regression. All 6 frontend tests passed and TypeScript reported no errors. The full suite logged sandbox network failures and transient SQLite locks. Native broker 10010, a broker WAN interruption, automatic startup reconciliation, deployed browser checks and fresh cross-currency execution remain unverified.
+
+## Startup and P1-05 after 2450856
+
+Verified main at 2450856. Headway USC demo preflight was flat. WSGI and ASGI now check pending Headway demo rows during initialization. Reconcile within a database transaction using the matching login and server, without configured login fallback. Leave unresolved fills quarantined and withhold the WSGI bot resume handoff on inconsistent or unavailable state.
+
+### P0-13 | Startup evidence
+
+The automatic WSGI and ASGI hooks each ran twice with a temporary journal seeded from a previously closed Headway BTCUSD demo ticket. The fixture required the observed two-hour shift to restore the original broker chronology. All four fresh processes verified the expected close timestamp, closed status and -0.006 USD gross. The second start of each pair tested idempotency. No manual reconciliation command or order submission was used. Headway was flat before the read-only checks.
+
+Open positions, ambiguous fills, account mismatch, lost connectivity and heartbeat resumption are covered by controlled fixtures. Recovery of a previously open interrupted trade was exercised in the earlier explicit drill. No new unattended trade was required. Automatic recovery is scoped to journal records tagged Headway-Demo. An unresolved match keeps automatic resume paused. No WAN interruption or native partial fill is claimed.
+
+### P1-05 | Replay comparison
+
+Run `scripts/verify_headway_replay.py` with the Headway USC demo connected. This read-only check uses a moving window of completed BTCUSD bars. Exact counts can change with the window.
+
+- In the final comparison, 2,125 H1 and 531 H4 rebuilt OHLC buckets matched native bars. The smaller initial window had no eligible decisions, so the comparison was expanded to 2,048 consecutive M15 decisions.
+- The scanner agreed on side, regime, macro bias, stop and target for all 2,048 historical decisions, including 111 eligible entry signals. With identical fills and prior spread estimates, both decision streams produced the same 30 simulated events (15 entries and 15 exits). The replay used a 10,000 USD research balance and continuous quantities. This was a historical comparison, with no order routing.
+- The scanner and replay share the swing decision function. This tests aggregation, timestamps and execution sequencing. Independent alpha, fill quality and identical live executions remain unproven. Intrabar ordering, fixed venue offsets across DST changes, slippage and omitted financing still require data. Financing defaults to zero when the dataset supplies no charge. Timeframes without complete multi-timeframe history remain exploratory.
+
+### Final regression evidence
+
+The full backend suite passed 229 tests and Django reported no system check issues. All 6 frontend tests passed. Network-restricted tests logged unavailable external data and transient SQLite locks. These runs do not verify external service availability. The four read-only automatic startup checks passed again with the final safeguards. Headway-Demo USC was the only terminal used for broker verification. No new orders were sent.

@@ -63,3 +63,41 @@ def bracket(position, opening, high, low, spread, slip, opposite=False):
     if sign * (favorable - target) >= 0:
         return market(target), "take-profit"
     return None, ""
+
+
+def bar_costs(bar, default_half_spread, default_slip, default_fee):
+    """Full price spread and fractional rates known at the execution timestamp."""
+    spread = float(bar.get("spreadPrice", default_half_spread * 2))
+    slip = float(bar.get("slippageRate", default_slip))
+    fee = float(bar.get("feeRate", default_fee))
+    if not all(isfinite(x) and x >= 0 for x in (spread, slip, fee)) or max(slip, fee) >= 1:
+        raise ValueError("Invalid execution costs")
+    return spread / 2, slip, fee
+
+
+def carry_cost(bar, side, units):
+    """Signed account-currency cost per economic unit held across this open."""
+    key = "longFinancingPerUnit" if side in ("long", "buy") else "shortFinancingPerUnit"
+    cost = float(bar.get(key, 0)) * units
+    if not isfinite(cost):
+        raise ValueError("Invalid financing cost")
+    return cost
+
+
+def track_excursion(position, bar, exit_price):
+    """An exit bar guarantees only the opening and fill, never later extremes."""
+    direction = 1 if position["side"] in ("buy", "long") else -1
+    prices = (bar["low"], bar["high"]) if exit_price is None else (bar["open"], exit_price)
+    for price in prices:
+        change = direction * (float(price) - position["entry"])
+        if change > position.get("mfe", 0):
+            position["mfe"], position["mfeTime"] = change, bar["time"]
+        if change < position.get("mae", 0):
+            position["mae"], position["maeTime"] = change, bar["time"]
+
+
+def midpoint_bar(bar, half_spread):
+    """Preserve indicator prices. Convert bid-chart OHLC only for midpoint fills."""
+    if bar.get("priceBasis") != "bid":
+        return bar
+    return {**bar, **{key: float(bar[key]) + half_spread for key in ("open", "high", "low", "close")}}

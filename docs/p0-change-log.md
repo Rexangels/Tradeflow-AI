@@ -150,3 +150,29 @@ Removed the fabricated event schedule. Reject empty or malformed provider payloa
 `scripts/verify_calendar_outage.py` passed across four independent WSGI starts. A local TCP feed gave clear status for an event outside the window. Stopping the listener produced connection refusal and blocked entries with both stale and empty caches. Restoring it cleared the shield. This verifies the calendar provider boundary only.
 
 The full Django run passed 216 tests. A separate 41-test focused run passed after the final calendar API change, including its additional outage regression. All 6 frontend tests passed and TypeScript reported no errors. The full suite logged sandbox network failures and transient SQLite locks. Native broker 10010, a broker WAN interruption, automatic startup reconciliation, deployed browser checks and fresh cross-currency execution remain unverified.
+
+## Startup and P1-05 after 2450856
+
+Verified main at 2450856. Headway USC demo preflight was flat. WSGI and ASGI now check pending Headway demo rows during initialization. Reconcile within a database transaction using the matching login and server, without configured login fallback. Leave unresolved fills quarantined and withhold the WSGI bot resume handoff on inconsistent or unavailable state.
+
+### P0-13 | Automatic journal recovery
+
+- Both Django entry points now call `services/startup.py` after application initialization. Use a transaction and a reader with login fallback disabled. Match the server and account, then compare the final ticket set, direction, symbol, protection and economic quantity. Never retry submissions. Keep unattributed or unverified positions quarantined.
+- Guard the desktop resume flag and the heartbeat-driven status path. An incomplete MT5 snapshot also downgrades automatic scanning to alerts. The API remains available for manual review.
+- `scripts/verify_headway_startup.py` reconstructs the recorded close in temporary SQLite. The first fixture had a creation time later than the trade. Restoring the recorded entry chronology using the observed two-hour server offset allowed exact close-time checks. The offset applies only to that fixture.
+
+### P1-05 | Replay changes
+
+| Finding | Implementation | Reason |
+| --- | --- | --- |
+| 05a | Legacy EMA and mean-reversion signals execute at the next open. Liquidate remaining exposure at the final close with costs. | A completed close was unavailable for a simultaneous decision and fill. |
+| 05a | Excursions use full ranges only on surviving bars. On an exit bar retain the opening and executed price, with bar timestamps. | OHLC cannot establish whether another extreme preceded the exit. This is a conservative estimate. |
+| 05b | Use complete clock-aligned groups and reject missing components. The optional sessionOffsetMinutes sets a fixed boundary offset. Pass completed bars and historical execution quotes to the scanner's swing rules. | Avoid drifting buckets, accidental live price calls, and early proxy trades in multi-timeframe replay. |
+| 05c | Share cost and excursion helpers. Use the last completed MT5 spread as an estimate for the next open, respect bid-chart pricing, and allow per-bar feeRate, slippageRate and signed longFinancingPerUnit or shortFinancingPerUnit in account currency. | Avoid future spread leakage and account for carry on positions held across the bar boundary. |
+| 05c | Replace hardcoded 2x and 50x screener exposure with the trend replay's 95% capital default and optional contract grid. Report terminal exits and failed signals. | Explicit exposure limits and failed-signal checks prevent misleading comparisons. |
+
+Regression fixtures are in `backend/platform_api/tests/test_startup_replay.py`. Previously published rankings and performance reports predate these assumptions and need fresh runs before reuse.
+
+### Final regression evidence
+
+The full backend suite passed 229 tests and Django reported no system check issues. All 6 frontend tests passed. Network-restricted tests logged unavailable external data and transient SQLite locks. These runs do not verify external service availability. The four read-only automatic startup checks passed again with the final safeguards. Headway-Demo USC was the only terminal used for broker verification. No new orders were sent.

@@ -285,6 +285,7 @@ class TradingBotManager:
         hb = hb_row.value if (hb_row and isinstance(hb_row.value, dict)) else {}
         cfg = cls.get_config()
 
+        resume_blocked = False
         # Auto-resume in-process bot thread after a backend server restart if it was left running
         if (
             "test" not in sys.argv
@@ -292,7 +293,10 @@ class TradingBotManager:
             and hb.get("state") == "running"
             and hb.get("source") == "in_process_bot"
         ):
-            return cls.start(auto_trade=cfg["auto_trade_enabled"], mode=cfg["mode"])
+            from .startup import reconcile_on_startup
+            if reconcile_on_startup():
+                return cls.start(auto_trade=cfg["auto_trade_enabled"], mode=cfg["mode"])
+            resume_blocked = True
 
         in_process_alive = cls.is_thread_running()
         seconds_since_tick: Optional[int] = None
@@ -307,7 +311,7 @@ class TradingBotManager:
             except Exception:
                 pass
 
-        is_alive = in_process_alive or external_alive
+        is_alive = in_process_alive or (external_alive and not resume_blocked)
         telemetry_row = AppSetting.objects.filter(key="bot_scan_telemetry").first()
         scan_telemetry = telemetry_row.value if (telemetry_row and isinstance(telemetry_row.value, dict)) else None
         log_row = AppSetting.objects.filter(key="bot_activity_log").first()
@@ -320,6 +324,7 @@ class TradingBotManager:
         return {
             "edgeTrial": trial_status(now_utc),
             "isAlive": is_alive,
+            "resumeBlocked": resume_blocked,
             "isScanning": cls._is_scanning,
             "managedInProcess": in_process_alive,
             "secondsSinceTick": seconds_since_tick if is_alive else None,
