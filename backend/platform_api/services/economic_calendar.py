@@ -1,21 +1,10 @@
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import datetime, timezone as dt_timezone
 import logging
 from typing import Any, Optional
 
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
-
-
-# Major recurrent High-Impact economic indicators per currency
-HIGH_IMPACT_INDICATORS = {
-    "USD": ["CPI Inflation Rate", "Non-Farm Payrolls (NFP)", "Fed Interest Rate Decision", "FOMC Statement", "GDP Growth Rate", "PCE Price Index"],
-    "EUR": ["ECB Interest Rate Decision", "CPI Inflation Rate", "GDP Growth Rate", "ECB Press Conference"],
-    "GBP": ["BoE Interest Rate Decision", "CPI Inflation Rate", "GDP Growth Rate", "Employment Change"],
-    "AUD": ["RBA Interest Rate Decision", "CPI Inflation Rate", "Employment Change"],
-    "JPY": ["BoJ Interest Rate Decision", "BoJ Monetary Policy Statement", "CPI Inflation Rate"],
-    "CAD": ["BoC Interest Rate Decision", "Employment Change", "CPI Inflation Rate"],
-}
 
 
 class EconomicCalendarService:
@@ -135,7 +124,7 @@ class EconomicCalendarService:
                 return None
             # Map provider impact -> canonical.
             impact_map = {"High": "HIGH", "Medium": "MEDIUM", "Low": "LOW", "Holiday": "HOLIDAY"}
-            impact = impact_map.get(impact_raw, "LOW")
+            impact = impact_map[impact_raw]
             # Parse event time (provider uses -04:00 offsets).
             event_time = datetime.fromisoformat(date_raw)
             if event_time.tzinfo is None:
@@ -159,34 +148,6 @@ class EconomicCalendarService:
             return None
 
     @classmethod
-    def _fallback_events(cls, now, reason: str = "") -> list[dict[str, Any]]:
-        schedule = [
-            {"currency": "USD", "name": "CPI Inflation Rate (MoM/YoY)", "impact": "HIGH", "hour_offset": 2.5, "forecast": "3.1%", "previous": "3.2%"},
-            {"currency": "EUR", "name": "ECB Monetary Policy Statement", "impact": "HIGH", "hour_offset": 6.0, "forecast": "3.75%", "previous": "4.00%"},
-            {"currency": "GBP", "name": "BoE Interest Rate Decision", "impact": "HIGH", "hour_offset": 14.0, "forecast": "5.00%", "previous": "5.25%"},
-            {"currency": "AUD", "name": "RBA Rate Statement & Cash Rate", "impact": "HIGH", "hour_offset": 18.5, "forecast": "4.35%", "previous": "4.35%"},
-            {"currency": "USD", "name": "Non-Farm Payrolls (NFP)", "impact": "HIGH", "hour_offset": 22.0, "forecast": "175K", "previous": "190K"},
-        ]
-        events = []
-        for s in schedule:
-            event_time = now + timedelta(hours=s["hour_offset"])
-            events.append({
-                "id": f"{s['currency']}-{s['name'].replace(' ', '_')[:10]}-{int(event_time.timestamp())}",
-                "currency": s["currency"],
-                "name": s["name"],
-                "impact": s["impact"],
-                "scheduled_time": event_time.isoformat(),
-                "minutes_away": round((event_time - now).total_seconds() / 60.0),
-                "forecast": s["forecast"],
-                "previous": s["previous"],
-                "source": "simulated_fallback",
-                "fallback_reason": reason,
-            })
-        if reason:
-            logger.warning("Economic calendar using simulated fallback: %s", reason)
-        return sorted(events, key=lambda x: x["minutes_away"])
-
-    @classmethod
     def get_calendar_status(cls) -> dict[str, Any]:
         cached = cls._CACHE
         src = cached.get("source", "uninitialized")
@@ -194,18 +155,14 @@ class EconomicCalendarService:
             "source": src,
             "fetched_at": cached.get("fetched_at").isoformat() if cached.get("fetched_at") else None,
             "raw_event_count": len(cached.get("events_raw", [])),
-            "is_live": src in ("live_ff_mirror", "live_ff_mirror_stale"),
+            "is_live": src == "live_ff_mirror",
             "is_stale": src == "live_ff_mirror_stale",
             "url": cls._calendar_url(),
         }
 
     @classmethod
     def get_upcoming_events(cls, hours_ahead: int = 24) -> list[dict[str, Any]]:
-        """Live ForexFactory-mirror events with simulated fallback.
-
-        Returns canonical events sorted by minutes_away. Every event carries
-        a `source` field: live_ff_mirror | simulated_fallback.
-        """
+        """Use provider events only. Cached events retain explicit stale provenance."""
         now = timezone.now().astimezone(dt_timezone.utc)
         # Serve from cache when fresh.
         cached_at = cls._CACHE.get("fetched_at")
@@ -217,7 +174,7 @@ class EconomicCalendarService:
                 for r in raw:
                     ev = cls._parse_live_event(r, now)
                     if ev:
-                        parsed.append(ev)
+                        parsed.append({**ev, "source": source})
                 # Filter to window: keep recent past (-120m) through hours_ahead.
                 windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
                 return sorted(windowed, key=lambda x: x["minutes_away"])
@@ -226,13 +183,15 @@ class EconomicCalendarService:
         prev_fetched_at = cls._CACHE.get("fetched_at")
         try:
             raw, source = cls._fetch_live_raw()
-            cls._CACHE = {"events_raw": raw, "fetched_at": now, "source": source}
-            cls._save_disk_cache(raw, now)
             parsed = []
             for r in raw:
                 ev = cls._parse_live_event(r, now)
                 if ev:
                     parsed.append(ev)
+            if not parsed or len(parsed) != len(raw):
+                raise ValueError("Missing or invalid calendar events")
+            cls._CACHE = {"events_raw": raw, "fetched_at": now, "source": source}
+            cls._save_disk_cache(raw, now)
             windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
             return sorted(windowed, key=lambda x: x["minutes_away"])
         except Exception as exc:
@@ -245,12 +204,13 @@ class EconomicCalendarService:
             if stale_raw and stale_dt:
                 logger.warning("Economic calendar fetch failed (%s); serving cached weekly schedule from %s.", exc, stale_dt.isoformat())
                 cls._CACHE = {"events_raw": stale_raw, "fetched_at": stale_dt, "source": "live_ff_mirror_stale"}
-                parsed = [ev for r in stale_raw if (ev := cls._parse_live_event(r, now))]
+                parsed = [{**ev, "source": "live_ff_mirror_stale"} for r in stale_raw if (ev := cls._parse_live_event(r, now))]
                 windowed = [e for e in parsed if -120 <= e["minutes_away"] <= hours_ahead * 60]
                 return sorted(windowed, key=lambda x: x["minutes_away"])
 
-            cls._CACHE = {"events_raw": [], "fetched_at": now, "source": "simulated_fallback"}
-            return cls._fallback_events(now, reason=str(exc))
+            logger.warning("Economic calendar unavailable: %s", exc)
+            cls._CACHE = {"events_raw": [], "fetched_at": now, "source": "unavailable"}
+            return []
 
     @classmethod
     def is_news_blocked(
@@ -259,12 +219,13 @@ class EconomicCalendarService:
         buffer_before_minutes: int = 30,
         buffer_after_minutes: int = 15,
         fail_closed_on_unverified: bool = False,
+        events: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
         """
         Determines if a pair contains a currency that has High-Impact news scheduled
         within the danger window (-30 min to +15 min).
         When fail_closed_on_unverified=True, autonomous trades stand down if the
-        live calendar is unreachable and no cached weekly schedule exists.
+        calendar is stale or unavailable.
         Returns: (is_blocked, reason_message, event_dict)
         """
         clean = symbol.upper().replace("/", "").replace("_", "").replace("-", "")
@@ -286,23 +247,8 @@ class EconomicCalendarService:
         if not currencies:
             return False, None, None
 
-        events = cls.get_upcoming_events(hours_ahead=12)
-        url_cfg = (cls._calendar_url() or "").strip().lower()
-        calendar_intentionally_disabled = not url_cfg or url_cfg in ("disabled", "off", "none")
-        if (
-            fail_closed_on_unverified
-            and not calendar_intentionally_disabled
-            and cls._CACHE.get("source") == "simulated_fallback"
-        ):
-            return (
-                True,
-                (
-                    "ECONOMIC NEWS SHIELD UNVERIFIED: Live economic calendar feed is unreachable and no cached "
-                    "weekly schedule is available. Autonomous entries are paused until news clearance is verified."
-                ),
-                None,
-            )
-
+        if events is None:
+            events = cls.get_upcoming_events(hours_ahead=12)
         for event in events:
             # Global 'ALL' high-impact events (e.g. IMF meetings flagged HIGH) block everything.
             if event["impact"] == "HIGH" and (event["currency"] in currencies or event["currency"] == "ALL"):
@@ -316,4 +262,6 @@ class EconomicCalendarService:
                     )
                     return True, reason, event
 
+        if fail_closed_on_unverified and cls._CACHE.get("source") != "live_ff_mirror":
+            return True, "ECONOMIC NEWS SHIELD UNVERIFIED: A fresh calendar is required for new entries.", None
         return False, None, None

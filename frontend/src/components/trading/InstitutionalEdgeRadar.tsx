@@ -45,7 +45,9 @@ export const InstitutionalEdgeRadar: React.FC<InstitutionalEdgeRadarProps> = ({ 
   const shield = calendar?.shield_status;
   const mtf = mtfQuery.data;
 
-  const isBlockedByNews = shield?.is_blocked ?? false;
+  const unverified = calendarQuery.isError || !shield || !calendar?.calendar?.is_live;
+  const isBlockedByNews = unverified || shield?.is_blocked !== false;
+  const nextEvent = !unverified ? calendar?.events.find(event => event.minutes_away >= 0) : undefined;
   const isRollover = session?.is_rollover ?? false;
 
   return (
@@ -120,14 +122,14 @@ export const InstitutionalEdgeRadar: React.FC<InstitutionalEdgeRadarProps> = ({ 
                     : "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
                 }`}
               >
-                {isBlockedByNews ? "PAUSED (RED FOLDER)" : "SHIELD CLEAR"}
+                {unverified ? "UNVERIFIED" : isBlockedByNews ? "PAUSED (RED FOLDER)" : "SHIELD CLEAR"}
               </span>
             </div>
 
             {isBlockedByNews ? (
               <div className="space-y-1.5 mt-2">
                 <p className="text-xs text-rose-200 font-medium">
-                  {shield?.reason ?? "High-impact economic release imminent. New entries blocked."}
+                  {unverified ? "Waiting for a verified calendar. New entries are paused." : shield?.reason ?? "High-impact economic release imminent. New entries blocked."}
                 </p>
                 <p className="text-[11px] text-rose-300/80">
                   Protects capital from slippage, spread blowouts, and erratic spikes.
@@ -135,20 +137,20 @@ export const InstitutionalEdgeRadar: React.FC<InstitutionalEdgeRadarProps> = ({ 
               </div>
             ) : (
               <p className="text-xs text-slate-400 mt-2">
-                No high-impact releases affecting {symbol} within the -30m / +15m danger window. Normal algorithmic entries permitted.
+                No high-impact releases affecting {symbol} in the past 15 minutes or next 30 minutes.
               </p>
             )}
           </div>
 
           {/* Upcoming Event Countdown */}
-          {calendar?.events && calendar.events.length > 0 && calendar.events[0] && (
+          {nextEvent && (
             <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
               <span className="flex items-center gap-1">
                 <Calendar className="h-3 w-3 text-cyan-400" />
-                Next: {calendar.events[0].name.slice(0, 22)}...
+                Next: {nextEvent.name.slice(0, 22)}...
               </span>
               <span className="font-bold text-cyan-300">
-                in {calendar.events[0].minutes_away}m
+                in {nextEvent.minutes_away}m
               </span>
             </div>
           )}

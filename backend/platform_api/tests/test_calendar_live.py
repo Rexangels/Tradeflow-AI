@@ -63,10 +63,37 @@ class CalendarLiveTests(SimpleTestCase):
     def test_fallback_when_provider_down(self):
         with patch("urllib.request.urlopen", side_effect=Exception("offline")):
             events = EconomicCalendarService.get_upcoming_events(hours_ahead=24)
-        self.assertGreater(len(events), 0)
-        self.assertTrue(all(e["source"] == "simulated_fallback" for e in events))
+        self.assertEqual(events, [])
+        self.assertEqual(EconomicCalendarService.get_calendar_status()["source"], "unavailable")
         status = EconomicCalendarService.get_calendar_status()
         self.assertFalse(status["is_live"])
+
+    def test_stale_events_are_visible_but_cannot_clear_entry(self):
+        service = EconomicCalendarService
+        service._CACHE = dict(events_raw=_sample_feed(), source="live_ff_mirror",
+                              fetched_at=timezone.now() - timedelta(hours=2))
+        with patch.object(service, "_fetch_live_raw", side_effect=ConnectionResetError()):
+            events = service.get_upcoming_events()
+            self.assertEqual(events[0]["source"], "live_ff_mirror_stale")
+            self.assertFalse(service.get_calendar_status()["is_live"])
+            self.assertTrue(service.is_news_blocked("EUR/USD", fail_closed_on_unverified=True)[0])
+
+    def test_bad_feed_cannot_authorize_orders(self):
+        for payload in ([], [{}], _sample_feed() + [{}]):
+            with patch("urllib.request.urlopen", return_value=fake_response(payload)):
+                self.assertTrue(EconomicCalendarService.is_news_blocked("EUR/USD", fail_closed_on_unverified=True)[0])
+                self.assertEqual(EconomicCalendarService.get_calendar_status()["source"], "unavailable")
+
+    def test_calendar_api_does_not_show_clear_during_outage(self):
+        from rest_framework.test import APIRequestFactory
+        from platform_api.forex_views import EconomicCalendarView
+        request = APIRequestFactory().get("/api/v1/market/economic-calendar", {"symbol": "EUR/USD"})
+        with patch.object(EconomicCalendarService, "_fetch_live_raw", side_effect=ConnectionError()) as fetch:
+            response = EconomicCalendarView.as_view()(request)
+        fetch.assert_called_once()
+        self.assertEqual(response.data["events"], [])
+        self.assertTrue(response.data["shield_status"]["is_blocked"])
+        self.assertEqual(response.data["calendar"]["source"], "unavailable")
 
     def test_medium_events_do_not_block(self):
         now = timezone.now().astimezone(dt_timezone.utc)

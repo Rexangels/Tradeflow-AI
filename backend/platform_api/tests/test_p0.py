@@ -149,6 +149,13 @@ class ResearchTests(SimpleTestCase):
             self.assertTrue(client.execute_order(**args)["uncertain"])
             terminal.order_send.assert_called_once()
             terminal.order_send.side_effect = None
+            for code in (10031, 10012):
+                terminal.TRADE_RETCODE_CONNECTION = 10031
+                terminal.TRADE_RETCODE_TIMEOUT = 10012
+                terminal.order_send.reset_mock()
+                terminal.order_send.return_value = SimpleNamespace(retcode=code, comment="offline")
+                self.assertTrue(client.execute_order(**args)["uncertain"])
+                terminal.order_send.assert_called_once()
             terminal.order_send.return_value = SimpleNamespace(retcode=10010, volume=.01, order=6, price=2000)
             pos = SimpleNamespace(ticket=6, type=0, symbol="XAUUSD", volume=.01, sl=1999, tp=2002, price_open=2000)
             terminal.positions_get.side_effect = [(), (pos,)]
@@ -164,6 +171,27 @@ class ResearchTests(SimpleTestCase):
                 close.assert_called_once_with(6, expected_identity=("7", "Trial", "demo"))
                 self.assertFalse(result["protection_verified"])
                 self.assertTrue(result["protection_audit"]["emergency_close"]["success"])
+
+    def test_p13_partial_close_and_outage_do_not_resend(self):
+        from platform_api.services import mt5_client as gateway
+        terminal = MagicMock(ACCOUNT_TRADE_MODE_DEMO=0, TRADE_RETCODE_DONE_PARTIAL=10010)
+        terminal.account_info.return_value = SimpleNamespace(login=7, server="Headway-Demo", trade_mode=0)
+        terminal.positions_get.return_value = [SimpleNamespace(ticket=8, type=0, symbol="BTCUSD", volume=.02)]
+        terminal.symbol_info_tick.return_value = SimpleNamespace(bid=49000)
+        client = gateway.MT5Client.__new__(gateway.MT5Client)
+        with patch.object(gateway, "mt5", terminal), patch.object(gateway, "MT5_AVAILABLE", True), patch.object(
+                client, "_ensure_ipc_ready", return_value=True):
+            terminal.order_send.return_value = SimpleNamespace(retcode=10010, volume=.01, price=49000)
+            result = client.close_position(8)
+            self.assertTrue(result["partial"])
+            self.assertFalse(result["success"])
+            self.assertEqual(result["filled_qty"], .01)
+            terminal.order_send.assert_called_once()
+            terminal.order_send.reset_mock()
+            terminal.order_send.side_effect = TimeoutError()
+            self.assertTrue(client.close_position(8)["uncertain"])
+            terminal.order_send.assert_called_once()
+            terminal.history_deals_get.assert_not_called()
 
     def test_p11_exact_approval(self):
         args = ["v1", "EURUSD", "1h", {"rr": 2}]

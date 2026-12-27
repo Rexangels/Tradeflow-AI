@@ -213,3 +213,36 @@ This evidence covers the sampled USD-profit cent contract. Do not extrapolate it
 - P0-12. Local HTTPS trusted and untrusted origin tests passed. A deployed browser session remains unverified without a demo staging URL.
 - P0-13. Worker interruption and previously recorded emergency exit verified under controlled demo conditions. Connection reset, partial execution and account switching have mock coverage. No native 10010, broker network outage or full application restart was observed. A partial close remains in closing for reconciliation. Do not assume the remainder has been liquidated.
 - Final regression run on this branch passed 213 Django tests and 6 Vitest tests. Django system checks passed. Backend logs included blocked external requests, fallback calendar data and transient test database locks. The suite does not establish external service availability. Independent review remains open.
+
+## Headway-only follow-up after 440d022
+
+Verified main at 440d022 before changes. Headway-Demo was flat at 9999.40 USC. The FX quotes were over 52 hours old. Restrict those instruments to read-only calculations. No changes to machine networking, live accounts or deployed services.
+
+### P0-13 | Headway restart drill
+
+Two independent Django WSGI processes loaded the application settings and URL configuration against a disposable SQLite journal. After a protected 0.02 BTCUSD fill (6 USC planned risk), the harness dropped the Python MT5 connection, injected a lost acknowledgement and terminated the submitting process with an uncertain row. The fresh process explicitly ran reconciliation twice. It recovered one ticket in quarantine at 0.0002 economic units. A 0.01 exit left 0.0001 units with SL and TP intact. The supervisor closed the remainder. The journal reported -0.0116 USD and a separate read confirmed 9998.24 USC, zero positions and orders.
+
+This exercised a backend process restart with explicit reconciliation. It did not restart the user's desktop or MT5, interrupt the broker WAN, or prove automatic startup reconciliation. All three sends returned 10009. Split exits do not constitute a native partial fill.
+
+### P0-10 | Cross-currency calculations
+
+Use `scripts/verify_headway_cross.py` with the Headway USC demo. The read-only checker converts GBP losses using GBPUSD ask and JPY losses using inverse USDJPY bid. It checks tick economics, rounds down to the native lot step, compares the result against MT5 profit and margin calculations and restores hidden symbols. Entry and stop prices were separated by approximately 1%.
+
+| Pair | Side | Loss at 0.01 lot (USC) | Loss at 0.02 lot (USC) |
+| --- | --- | ---: | ---: |
+| EURGBP | Buy | 10.72 | 21.44 |
+| EURGBP | Sell | 10.69 | 21.38 |
+| EURJPY | Buy | 10.71 | 21.41 |
+| EURJPY | Sell | 10.69 | 21.39 |
+
+All four cases rejected 10 USC below minimum. Budgets of 15 and 25 USC produced 0.01 and 0.02 lots with 1.07 and 2.14 USC margin. All eight calculated losses matched within 0.011 USC. Stale quotes cannot establish executable prices. Cross-currency routing stays disabled for USC.
+
+### P1-17c | News feed failure
+
+Removed the fabricated event schedule. Reject empty or malformed provider payloads. Keep stale real releases visible with explicit source labels. A stale schedule can warn of a known event but cannot clear a new trade. Require fresh clearance in the API as well as the risk manager, including when the provider is disabled. The dashboard shows unverified when no usable result is available and hides stale countdowns. The first upcoming event excludes past releases. This covers entry clearance only. Point-in-time news replay remains open.
+
+### Outage and regression results
+
+`scripts/verify_calendar_outage.py` passed across four independent WSGI starts. A local TCP feed gave clear status for an event outside the window. Stopping the listener produced connection refusal and blocked entries with both stale and empty caches. Restoring it cleared the shield. This verifies the calendar provider boundary only.
+
+The full Django run passed 216 tests. A separate 41-test focused run passed after the final calendar API change, including its additional outage regression. All 6 frontend tests passed and TypeScript reported no errors. The full suite logged sandbox network failures and transient SQLite locks. Native broker 10010, a broker WAN interruption, automatic startup reconciliation, deployed browser checks and fresh cross-currency execution remain unverified.

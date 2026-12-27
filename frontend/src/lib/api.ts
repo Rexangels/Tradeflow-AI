@@ -747,6 +747,7 @@ export interface MarketDataStatusResponse {
 }
 
 export interface EconomicCalendarResponse {
+  calendar?: { source: string; is_live: boolean; is_stale: boolean };
   events: Array<{
     id: string;
     currency: string;

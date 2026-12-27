@@ -476,7 +476,8 @@ class EconomicCalendarView(APIView):
         events = EconomicCalendarService.get_upcoming_events(hours_ahead=24)
         shield_status = None
         if symbol:
-            is_blocked, reason, ev = EconomicCalendarService.is_news_blocked(symbol)
+            is_blocked, reason, ev = EconomicCalendarService.is_news_blocked(
+                symbol, fail_closed_on_unverified=True, events=events)
             shield_status = {"symbol": symbol, "is_blocked": is_blocked, "reason": reason, "event": ev}
         return Response(
             {
