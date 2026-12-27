@@ -95,3 +95,38 @@ Each output has two lines, off then on. Each contains settings, metrics, fold re
 | Original | 15590b302042 | c9fb76fb3089 |
 | Corrected | 0b321b96f7c7 | 4099cb551e00 |
 | Stress | 18170b0412f6 | c4284f477a66 |
+
+## 2026-12-26 to 2026-12-27 broker verification follow-up
+
+GitHub main advanced to 49757cf before verification. Alpaca returned ACTIVE from the fixed paper endpoint. The initial MT5 demo attempt required a separate portable terminal, matching trial login and native demo trade mode. No live fallback is permitted.
+
+- The configured Exness trial rejected authentication. The first attempt stopped before account queries or orders. The normal terminal profile was left alone.
+
+- Alpaca paper accepted a one-share $1 DAY limit bracket. Both child orders were held, the parent was recovered by client ID, then cancelled with no fill. Final paper positions and open orders were zero. A separate in-memory replay matched confirmed price and quantity for 294 paper fills. The history lacked protective leg evidence, so no replayed fill was marked protected.
+- The operator authorized the existing real cent session for subsequent checks. Only historical reconciliation, quotes and calculations were used on that account. MT5 reported real mode, USC and automation disabled. The first USDJPY probe revealed a 100-fold overstatement from assuming a standard contract payout in dollars before applying the cent multiplier.
+
+### Broker observations
+
+All five symbols reported a minimum and step of 0.01 lot. The table uses the corrected comparison run. Loss and margin are in USC, not dollars. The simulated stop is roughly 1% below the observed ask. Quotes were broker snapshots, including stale weekend quotes. No stop was placed. The BTC quote moved between calibration and replay.
+
+| Instrument | Nominal units/lot | Effective units/lot | Ask → test stop | MT5 loss at 0.01 | Replay loss | Margin 0.01 / 0.02 |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| USDJPY | 100000 | 1000 | 162.053 → 160.432 | −10.10 | −10.1040 | 2.00 / 4.00 |
+| EURGBP | 100000 | 1000 | 0.83808 → 0.82970 | −10.72 | −10.7192 | 2.14 / 4.28 |
+| XAUUSD | 100 | 1 | 3638.27 → 3601.89 | −36.38 | −36.3800 | 7.28 / 14.55 |
+| BTCUSD | 1 | 0.01 | 49353.00 → 48859.47 | −4.94 | −4.9353 | 1.48 / 2.96 |
+| EURUSD | 100000 | 1000 | 1.07087 → 1.06016 | −10.71 | −10.7100 | 2.14 / 4.28 |
+
+For EURGBP the rate was GBPUSD ask 1.27914. The original USDJPY estimate was −1010.3969 USC. Multiplying the nominal contract by 0.01 before calculating base units matched all five broker losses within 0.005 USC. This verifies a payout convention on the observed account, not a universal rule for cent accounts. The margin values come from MT5 order_calc_margin. The probe checked monotonicity at twice the minimum lot. It did not verify an independent dynamic margin model or submit a real order.
+
+### Reconciliation and disposition
+
+- **P0-04 – verified for the sampled account and cases.** The broker returned 15 position groups in 180 days of history. For 14 complete positions the journal matched aggregated realized P&L, recorded costs and volume-weighted exit prices. Independently recomputing gross P&L from fills matched all 14 within 0.011 USC, including six JPY cross trades using the last non-future USDJPY tick within 15 seconds of exit. One incomplete group was excluded. The existing USD gold replay is unchanged.
+- **P0-10 – partial.** The verified lot grid, tick economics and native margin probes exposed a real difference between nominal and economic units. The replay correction is isolated from live sizing. The routing service still uses nominal size. Do not approve automatic USC execution. Verify any future routing correction on a functioning cent demo, including the maximum approved risk after final rounding.
+- **P0-13 – partial.** All 14 completed positions recorded initial stop and target on their entry orders. One position was open with both protections during inspection. No live positions, protective levels or orders were changed. There were no real split entries or exits. A paper order acceptance, lookup and cancellation and 294 paper fill reconstructions passed. Held child orders are not proof of protection after a fill. The in-memory paper check exercised the client and lifecycle helpers, not a full worker restart. MT5 demo submission, partial fills, recovery after disconnect and post-fill emergency close remain unverified at broker level.
+
+MT5 quote visibility was restored for EURGBP, XAUUSD and BTCUSD. The temporary read-only terminal was closed. The original trial login failure remains unresolved. No real order was sent and no automatic approval was issued. Historical P&L verification does not establish future profitability.
+
+### Regression run on 27 December
+
+Local revision 4bfe2bf passed all 210 Django tests in 310.038 seconds. Django system checks passed. Provider requests were blocked in the isolated suite and a transient SQLite lock was logged. The broker observations above came from separate authenticated probes. No frontend files changed. GitHub main was verified at 49757cf before and after the probes. The follow-up stays on the local review branch.

@@ -33,3 +33,28 @@ All paths below are relative to backend/platform_api unless stated otherwise. Ea
 ### How to extend this record
 
 Append a dated entry with finding ID, observed failure, changed function, decision and alternatives, test name, revision, input fingerprint, result, residual risk and rollout or rollback steps. Keep earlier results intact. Link a new report for every verification round. On rollback pause routing first, retain the intent history and reconcile outstanding positions before changing workers.
+
+## 2026-12-26 to 2026-12-27 broker verification follow-up
+
+GitHub main advanced to 49757cf before verification. Alpaca returned ACTIVE from the fixed paper endpoint. The initial MT5 demo attempt required a separate portable terminal, matching trial login and native demo trade mode. No live fallback is permitted.
+
+- The configured Exness trial rejected authentication. The first attempt stopped before account queries or orders. The normal terminal profile was left alone.
+
+- Alpaca paper accepted a one-share $1 DAY limit bracket. Both child orders were held, the parent was recovered by client ID, then cancelled with no fill. Final paper positions and open orders were zero. A separate in-memory replay matched confirmed price and quantity for 294 paper fills. The history lacked protective leg evidence, so no replayed fill was marked protected.
+- The operator authorized the existing real cent session for subsequent checks. Only historical reconciliation, quotes and calculations were used on that account. MT5 reported real mode, USC and automation disabled. The first USDJPY probe revealed a 100-fold overstatement from assuming a standard contract payout in dollars before applying the cent multiplier.
+
+### P0-04 and P0-10 contract correction
+
+The broker’s nominal contract size and the number of economic base units per lot differed by 100 on this particular USC account. The old simulation multiplied a nominal contract by the USD-to-USC conversion without adjusting the contract. Added instrumentContract.payoutScale to the serializer and effective_contract_size in services/fills.py. The simulator requires an explicit scale for USC. The observed cent contract uses 0.01. Standard contracts retain 1. Currency conversion still maps one actual dollar to 100 cents. Never infer a broker’s contract economics from its account label alone.
+
+The new offline regression test test_p04_usc_nominal_contract_vs_broker_losses checks five observed examples and their lot grids. The existing production MT5 route still converts approved units using the nominal contract. It may undersize or reject an otherwise valid order. Correcting that conversion could increase routed lots by a factor of 100. It was deliberately left unchanged in this verification round. Keep automatic approvals empty pending a separate demo execution review.
+
+### P0-13 broker evidence
+
+The paper adapter recovered and cancelled a bracket, and 14 completed MT5 positions matched historical profit, fees and exit price. None included partial deals. Preserve the mocked tests and obtain controlled demo evidence for partial execution, disconnection, restart and protection after fills. The [broker evidence table](p0-second-audit.md#broker-observations) records the limits.
+
+The scripts use isolated Django databases. scripts/demo_verify.py defaults to no action and only --paper-cancel-test submits a simulated order at the fixed paper endpoint. --paper replays history. --mt5 requires an authenticated, isolated USD demo terminal. scripts/verify_cent_readonly.py uses the existing USC terminal with automation disabled. It reads historical deals, temporarily subscribes to quotes and restores visibility. No broker data files, keys, account numbers or login details are committed.
+
+### Regression run on 27 December
+
+Local revision 4bfe2bf passed all 210 Django tests in 310.038 seconds. Django system checks passed. Provider requests were blocked in the isolated suite and a transient SQLite lock was logged. The broker observations above came from separate authenticated probes. No frontend files changed. GitHub main was verified at 49757cf before and after the probes. The follow-up stays on the local review branch.
