@@ -672,7 +672,7 @@ class OrderExecutionService:
         )
 
         open_tickets = {
-            int(position_id)
+            int(position_id): position
             for position in positions
             for position_id in (getattr(position, "ticket", None), getattr(position, "identifier", None))
             if position_id is not None
@@ -707,6 +707,18 @@ class OrderExecutionService:
                 ticket = None
 
             if ticket is not None and ticket in open_tickets and (active_mt5_mode is None or trade.mode == active_mt5_mode):
+                # A split exit leaves the ticket open. Preserve entry volume for history.
+                pos = open_tickets[ticket]
+                volume = positive(getattr(pos, "volume", None))
+                contract = positive(audit.get("contract_size"))
+                if (trade.mode == active_mt5_mode and audit.get("account")
+                        and audit.get("broker_symbol") == getattr(pos, "symbol", None)
+                        and audit.get("broker_symbol") and volume and contract
+                        and 0 < volume * contract < trade.qty - 1e-10):
+                    audit["remaining_volume"] = volume
+                    # Don't overwrite a concurrent close or a newer reduction.
+                    TradeLog.objects.filter(pk=trade.pk, status=trade.status, qty=trade.qty).update(
+                        qty=volume * contract, execution_audit=audit)
                 continue
 
             result = client.get_closed_position_summary(ticket) if (

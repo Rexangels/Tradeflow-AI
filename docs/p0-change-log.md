@@ -76,3 +76,16 @@ The probe used the real adapter and an isolated Django database with a guarded t
 Added the read-only --compare-usd-demo option to scripts/demo_verify.py. It requires the selected Trial10 USD demo and checks the 0.01 grid, nominal contract, native profit, margin and preflight on five symbols. It never sends orders. It also models the observed cent payout at scale 0.01. Record both stop and current-bid conversion results for USDJPY because Trial10 and the prior USC probe used different valuation bases. No live sizing or credentials changed. The native USD results cannot establish cent routing correctness.
 
 Tests passed for 28 cases across test_p0, test_mt5_risk_safety and test_phase3_mt5_adapter. The first extended recovery test omitted prior positions from its mocked terminal, creating a false history lookup. The corrected fixture retains all active positions across recovery attempts. Legacy and current comment formats both pass. Read-only order_check returned error −2 for 31 characters and zero for 24. Keep the exact broker comment in each journal entry when changing formats in future.
+
+## 2026-12-27 | Trial10 recovery and exit checks
+
+Remote main matched d42b835 before testing. Trial10 USD demo preflight showed zero positions and orders. Use an isolated journal and retain broker stops during fault injection. Count only a broker partial execution as evidence of a native partial fill.
+
+After a Python IPC disconnect and reattach, the submitting intent recovered its original ticket in quarantine. The 0.02 BTCUSDm entry filled fully. Two 0.01 exits reconciled to -0.12 USD, but the journal still showed 0.02 between exits despite 0.01 remaining with SL and TP. The first emergency probe did not sustain the simulated fault. Cleanup closed the position and confirmed zero positions and orders.
+
+Sync now reduces journal units on a smaller positive broker volume for the matching account, mode, ticket and symbol. Preserve original broker_volume for attribution and record remaining_volume on reduction. Conditional updates protect concurrent closes. Extended regressions cover repeats, stale larger snapshots and automatic ticket closure after a simulated partial fill with missing stop readback.
+
+- Emergency retest hid SL in the application readback only after checking the real bracket. The automatic 0.01 BTCUSDm close succeeded and history showed -0.06 USD.
+- After the fix, the 0.02 reconnect retest showed 0.01 in both systems after one exit, with both protections intact. Two exits at 49357.10 reconciled to -0.14 USD. All 28 focused tests passed.
+- Native partial fill remains unverified. All test sends returned 10009. The 24-hour history had 12 trade orders with one deal each and no partial order state. Retcode 10010 has simulated coverage only.
+- Four demo entries including the cleanup probe reduced the demo balance from 49.94 to 49.58 USD. Independent final check showed zero positions and pending orders.

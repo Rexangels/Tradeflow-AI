@@ -167,3 +167,16 @@ Reproduce the non-submitting checks with the demo already connected and isolated
 ```
 
 All 28 focused tests passed. The complete 210-test result above belongs to the preceding revision. No second order was submitted for the comment fix. Separate preflight probes rejected 31 characters and accepted 24.
+
+## 2026-12-27 | Trial10 recovery and exit checks
+
+Remote main matched d42b835 before testing. Trial10 USD demo preflight showed zero positions and orders. Use an isolated journal and retain broker stops during fault injection. Count only a broker partial execution as evidence of a native partial fill.
+
+After a Python IPC disconnect and reattach, the submitting intent recovered its original ticket in quarantine. The 0.02 BTCUSDm entry filled fully. Two 0.01 exits reconciled to -0.12 USD, but the journal still showed 0.02 between exits despite 0.01 remaining with SL and TP. The first emergency probe did not sustain the simulated fault. Cleanup closed the position and confirmed zero positions and orders.
+
+The disconnect test dropped Python IPC after execution and withheld the acknowledgement from the journal. The terminal stayed online. Recovery matched the ticket without resubmission and retained unprotected status pending risk verification. No network outage or process restart was exercised.
+
+- Emergency retest hid SL in the application readback only after checking the real bracket. The automatic 0.01 BTCUSDm close succeeded and history showed -0.06 USD.
+- After the fix, the 0.02 reconnect retest showed 0.01 in both systems after one exit, with both protections intact. Two exits at 49357.10 reconciled to -0.14 USD. All 28 focused tests passed.
+- Native partial fill remains unverified. All test sends returned 10009. The 24-hour history had 12 trade orders with one deal each and no partial order state. Retcode 10010 has simulated coverage only.
+- Four demo entries including the cleanup probe reduced the demo balance from 49.94 to 49.58 USD. Independent final check showed zero positions and pending orders.

@@ -146,6 +146,14 @@ class ResearchTests(SimpleTestCase):
             self.assertEqual(result["volume"], .01)
             self.assertTrue(result["partial"] and result["protection_verified"])
 
+            pos.sl = 0
+            terminal.positions_get.side_effect = [(), (pos,)]
+            with patch.object(client, "close_position", return_value={"success": True}) as close:
+                result = client.execute_order(**args)
+                close.assert_called_once_with(6)
+                self.assertFalse(result["protection_verified"])
+                self.assertTrue(result["protection_audit"]["emergency_close"]["success"])
+
     def test_p11_exact_approval(self):
         args = ["v1", "EURUSD", "1h", {"rr": 2}]
         key = fingerprint(args)
@@ -274,7 +282,14 @@ class ExecutionTests(TestCase):
                 Desk.sync_closed_mt5_trade_logs()
                 row.refresh_from_db()
                 self.assertEqual(row.status, state)
-        self.assertEqual(row.qty, 1000)
+            for volume, expected in [(.005, 500), (.005, 500), (.01, 500)]:
+                terminal.positions_get.return_value[0].volume = volume
+                Desk.sync_closed_mt5_trade_logs()
+                row.refresh_from_db()
+                self.assertEqual(row.qty, expected)
+                self.assertEqual(row.execution_audit["broker_volume"], .01)
+                self.assertEqual(row.execution_audit["remaining_volume"], .005)
+                self.assertEqual(row.status, "unprotected")
         for i, length in enumerate((24, 31)):
             key = str(i) * 40
             audit = dict(account="7", broker_symbol="EURUSD", contract_size=100000)
