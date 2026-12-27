@@ -19,9 +19,44 @@ except ImportError:
     MT5_AVAILABLE = False
 
 
+def account_mode(info):
+    """A server name cannot establish whether funds are real."""
+    mode = getattr(info, "trade_mode", None)
+    if mode is not None and mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", None):
+        return "demo"
+    if mode is not None and mode == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", None):
+        return "live"
+    return "unknown"
+
+
+def account_identity(info):
+    mode = account_mode(info)
+    if mode not in ("demo", "live") or not getattr(info, "login", None) or not getattr(info, "server", None):
+        return None
+    return str(info.login), info.server, mode
+
+
 def mt5_intent_comment(key):
     """The installed Python bridge rejects long tracking strings before submission."""
     return key[:24]
+
+
+def economic_contract_size(info, overview):
+    """Economic base units per lot. Cash denomination alone does not imply payout."""
+    nominal = float(info.trade_contract_size)
+    if overview.get("currency") == "USD":
+        return nominal
+    if (overview.get("currency") != "USC" or overview.get("mode") != "demo"
+            or getattr(info, "currency_profit", None) != "USD"):
+        raise ValueError("Unverified cent contract or profit currency")
+    tick = float(getattr(info, "trade_tick_size", 0) or 0)
+    loss = float(getattr(info, "trade_tick_value_loss", 0) or 0)
+    if not all(math.isfinite(v) and v > 0 for v in (nominal, tick, loss)):
+        raise ValueError("Unverified cent tick economics")
+    # USD-quoted linear contract, loss quoted in USC per tick per lot.
+    if not math.isclose(loss, tick * nominal, rel_tol=1e-6):
+        raise ValueError("Unverified cent payout scale")
+    return nominal / 100
 
 
 def normalise_mt5_volume(requested_volume: float, symbol_info: Any = None) -> float:
@@ -165,7 +200,7 @@ class MT5Client:
             "currency": account_info.currency,
             "leverage": account_info.leverage,
             "name": account_info.name,
-            "trade_mode": "demo" if "trial" in account_info.server.lower() or "demo" in account_info.server.lower() else "live",
+            "trade_mode": account_mode(account_info),
         }
 
     def _ensure_ipc_ready(self) -> bool:
@@ -232,7 +267,8 @@ class MT5Client:
         return {
             "broker": "mt5",
             "brokerName": f"Exness MT5 ({info.server})",
-            "mode": "demo" if "trial" in info.server.lower() or "demo" in info.server.lower() else "live",
+            "mode": account_mode(info),
+            "server": info.server,
             "accountNumber": str(info.login),
             "currency": info.currency,
             "isCentAccount": is_cent,
@@ -280,7 +316,7 @@ class MT5Client:
             entry_px = float(pos.price_open)
             curr_px = float(pos.price_current)
             qty_val = float(pos.volume)
-            pnl = round(float(pos.profit) / divisor, 2)
+            pnl = round(float(pos.profit) / divisor, 4 if is_cent else 2)
             cost_val = round(qty_val * entry_px, 2)
             market_val = round(qty_val * curr_px, 2)
             pnl_pct = round((pnl / cost_val) * 100.0, 2) if cost_val > 0 else 0.0
@@ -366,6 +402,8 @@ class MT5Client:
         max_risk_pct: float = 2.0,
         require_stop_loss: bool = True,
         min_rr_ratio: float = 0.0,
+        expected_mode: Optional[str] = None,
+        expected_server: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Routes a market execution order directly to Exness via MT5.
@@ -565,8 +603,23 @@ class MT5Client:
                 or not math.isfinite(account_info.margin_free) or margin > account_info.margin_free):
             return {"success": False, "error": "Insufficient or unverified margin"}
         risk_audit.update(margin=margin, contract_size=contract_size)
+        mode = account_mode(account_info)
+        server = getattr(account_info, "server", None)
+        if (mode not in ("demo", "live") or not server
+                or (expected_mode and mode != expected_mode)
+                or (expected_server and server != expected_server)):
+            return {"success": False, "error": "Unverified or changed MT5 account mode or server"}
+        if account_info.currency == "USC" and mode != "demo":
+            return {"success": False, "error": "Live USC sizing requires native cent demo validation"}
+        current = mt5.account_info()
+        if (not current or current.login != account_info.login or current.currency != account_info.currency
+                or account_mode(current) != mode or getattr(current, "server", None) != server):
+            return {"success": False, "error": "MT5 account changed before submission"}
         order_started_at = time.time()
-        result = mt5.order_send(request)
+        try:
+            result = mt5.order_send(request)
+        except OSError:
+            return {"success": False, "uncertain": True, "error": "MT5 acknowledgement lost. Reconcile before retrying."}
         if result is None:
             err_code, err_desc = mt5.last_error()
             return {"success": False, "uncertain": True, "error": f"MT5 order_send returned None: {err_desc} ({err_code})"}
@@ -576,7 +629,8 @@ class MT5Client:
             return {
                 "success": False,
                 "error": f"MT5 order rejected: {result.comment} (Retcode: {result.retcode})",
-                "uncertain": result.retcode in (mt5.TRADE_RETCODE_PLACED, mt5.TRADE_RETCODE_TIMEOUT),
+                "uncertain": result.retcode in (mt5.TRADE_RETCODE_PLACED, mt5.TRADE_RETCODE_TIMEOUT,
+                                                mt5.TRADE_RETCODE_CONNECTION),
                 "retcode": result.retcode,
             }
 
@@ -670,12 +724,12 @@ class MT5Client:
         emergency_close = None
         if position is not None and not protection_verified:
             try:
-                emergency_close = self.close_position(int(position.ticket))
+                emergency_close = self.close_position(int(position.ticket), expected_identity=account_identity(account_info))
             except Exception as exc:
                 emergency_close = {"success": False, "error": f"Emergency close raised an error: {exc}"}
         elif position is None and result.order:
             try:
-                emergency_close = self.close_position(int(result.order))
+                emergency_close = self.close_position(int(result.order), expected_identity=account_identity(account_info))
             except Exception as exc:
                 emergency_close = {"success": False, "error": f"Emergency close by order ticket raised an error: {exc}"}
 
@@ -718,7 +772,7 @@ class MT5Client:
             "message": f"Exness MT5 order #{result.order} executed at {result.price}",
         }
 
-    def close_position(self, ticket: int | str) -> dict[str, Any]:
+    def close_position(self, ticket: int | str, *, expected_identity=None) -> dict[str, Any]:
         """
         Liquidates a position by ticket.
         """
@@ -728,6 +782,9 @@ class MT5Client:
             err = (self._last_error_result or {}).get("error")
             return {"success": False, "error": f"MT5 terminal connection failed: {err}"}
 
+        identity = account_identity(mt5.account_info())
+        if not identity or (expected_identity and expected_identity != identity):
+            return {"success": False, "error": "MT5 account mismatch before close"}
         ticket_int = int(ticket)
         raw_positions = mt5.positions_get()
         if raw_positions is None and self._reconnect_once():
@@ -765,7 +822,12 @@ class MT5Client:
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
 
-        result = mt5.order_send(request)
+        if account_identity(mt5.account_info()) != identity:
+            return {"success": False, "error": "MT5 account changed before close"}
+        try:
+            result = mt5.order_send(request)
+        except OSError:
+            return {"success": False, "uncertain": True, "error": "Close acknowledgement lost"}
         if result and result.retcode == mt5.TRADE_RETCODE_DONE_PARTIAL:
             return {"success": False, "partial": True, "filled_qty": result.volume, "closed_price": result.price,
                     "error": "Partial close, reconcile remaining position"}
@@ -775,6 +837,8 @@ class MT5Client:
             return {"success": False, "error": "Position closure requires reconciliation"}
 
         summary = self.get_closed_position_summary(ticket_int)
+        if account_identity(mt5.account_info()) != identity:
+            return {"success": False, "uncertain": True, "error": "Account changed during close"}
         if not summary:
             return {"success": False, "error": "Close acknowledged, waiting for complete deal history"}
         return {
@@ -818,7 +882,9 @@ class MT5Client:
             for deal in deals
         )
         account_info = mt5.account_info()
-        divisor = 100.0 if account_info and ("usc" in account_info.currency.lower() or "cent" in account_info.currency.lower()) else 1.0
+        if not account_info or not getattr(account_info, "currency", None):
+            return None
+        divisor = 100.0 if ("usc" in account_info.currency.lower() or "cent" in account_info.currency.lower()) else 1.0
         last_close = max(closing, key=lambda deal: getattr(deal, "time", 0))
         reason_code = getattr(last_close, "reason", None)
         if reason_code == getattr(mt5, "DEAL_REASON_SL", object()):
@@ -836,8 +902,8 @@ class MT5Client:
         closed_at = datetime.fromtimestamp(close_time, tz=dt_timezone.utc) if close_time else None
         return {
             "closed_price": sum(float(d.volume) * float(d.price) for d in closing) / exited,
-            "profit": round(gross / divisor, 2),
-            "fee_paid": round(-costs / divisor, 2),
+            "profit": round(gross / divisor, 4 if divisor == 100 else 2),
+            "fee_paid": round(-costs / divisor, 4 if divisor == 100 else 2),
             "pnl_source": "broker_history_net",
             "exit_reason": exit_reason,
             "closed_at": closed_at,

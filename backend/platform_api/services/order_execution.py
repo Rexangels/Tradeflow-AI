@@ -176,11 +176,12 @@ class OrderExecutionService:
         if edge_review is not None and broker != "mt5":
             return {"success": False, "error": "Trial requires MT5."}
         if broker == "mt5":
-            from .mt5_client import get_mt5_client, normalise_mt5_volume, mt5_intent_comment
+            from .mt5_client import get_mt5_client, normalise_mt5_volume, mt5_intent_comment, economic_contract_size
             mt5_client = get_mt5_client()
             try:
+                sizing_account = mt5_client.get_account_overview()
                 info = mt5_client.instrument(disp_sym)
-                contract = float(info.trade_contract_size)
+                contract = economic_contract_size(info, sizing_account)
                 if quantity_unit == "lots":
                     qty *= contract
             except ValueError as exc:
@@ -239,6 +240,11 @@ class OrderExecutionService:
         qty = allowed
         if broker == "mt5":
             mt5_overview = mt5_client.get_account_overview()
+            if any(sizing_account.get(k) != mt5_overview.get(k)
+                   for k in ("accountNumber", "server", "currency", "mode")):
+                return {"success": False, "error": "MT5 account changed during sizing"}
+            if mt5_overview.get("mode") not in ("demo", "live"):
+                return {"success": False, "error": "Unknown MT5 account mode"}
             mt5_mode = "mt5_live" if mt5_overview.get("mode") == "live" else "mt5_demo"
             if not mt5_overview.get("accountNumber") or mt5_overview.get("currency") not in ("USD", "USC"):
                 return {"success": False, "error": "Unverified account or unsupported currency"}
@@ -266,7 +272,8 @@ class OrderExecutionService:
             audit.update(approval_hash=fingerprint([strategy_version, norm_sym, signal.timeframe, params]),
                          timeframe=signal.timeframe)
         if broker == "mt5":
-            audit.update(contract_size=contract, account=mt5_overview.get("accountNumber"),
+            audit.update(contract_size=contract, nominal_contract_size=info.trade_contract_size, account=mt5_overview.get("accountNumber"),
+                         server=mt5_overview.get("server"),
                          broker_comment=mt5_intent_comment(key),
                          broker_symbol=info.name, lots=vol)
         if TradeLog.objects.filter(status__in=["intent", "submitting", "uncertain", "unprotected", "partial", "closing", "accepted", "submitted"]).exists():
@@ -284,7 +291,8 @@ class OrderExecutionService:
         transition(trade_log, "submitting")
         if broker == "mt5":
             mt5_res = mt5_client.execute_order(
-                contract_size=contract, account_number=mt5_overview.get("accountNumber"),
+                contract_size=info.trade_contract_size, account_number=mt5_overview.get("accountNumber"),
+                expected_mode=mt5_overview["mode"], expected_server=mt5_overview.get("server"),
                 symbol=disp_sym,
                 side=side,
                 volume=vol,
@@ -508,6 +516,7 @@ class OrderExecutionService:
         if cls.get_active_broker() == "mt5":
             from .mt5_client import get_mt5_client
             mt5_client = get_mt5_client()
+            overview = mt5_client.get_account_overview()
             positions = mt5_client.get_open_positions()
             target_ticket = None
             if str(symbol).startswith("MT5-"):
@@ -521,24 +530,29 @@ class OrderExecutionService:
             if qty is not None:
                 return {"success": False, "error": "MT5 quantity closes require broker reconciliation"}
             if target_ticket:
-                row = TradeLog.objects.filter(alpaca_order_id=f"MT5-{target_ticket}",
-                    status__in=["open", "unprotected"]).first()
+                identity = (overview.get("accountNumber"), overview.get("server"), overview.get("mode"))
+                if not all(identity) or identity[2] not in ("demo", "live"):
+                    return {"success": False, "error": "Unverified MT5 account"}
+                row = TradeLog.objects.filter(alpaca_order_id=f"MT5-{target_ticket}").first()
                 if row:
-                    account = row.execution_audit.get("account")
-                    if account and account != mt5_client.get_account_overview().get("accountNumber"):
+                    audit = row.execution_audit
+                    if (audit.get("account") != identity[0] or audit.get("server", identity[1]) != identity[1]
+                            or row.mode != f"mt5_{identity[2]}"):
                         return {"success": False, "error": "MT5 account mismatch"}
+                    if row.status not in ("open", "unprotected", "closing"):
+                        return {"success": False, "error": "Reconcile MT5 ticket before closing"}
+                    if row.status == "closing":
+                        return {"success": False, "error": "Close already requested"}
                     if not TradeLog.objects.filter(pk=row.pk, status=row.status).update(status="closing"):
                         return {"success": False, "error": "Close already requested"}
                     transition(row, "closing", ticket=target_ticket)
-                close_res = mt5_client.close_position(target_ticket)
+                close_res = mt5_client.close_position(target_ticket, expected_identity=identity)
                 if row and not close_res.get("success"):
                     transition(row, "closing", details=close_res)
                 if not close_res.get("success"):
                     return close_res
-                # Match the closed broker ticket so other positions in the
-                # same pair remain open in the audit journal.
-                mt5_order_id = f"MT5-{target_ticket}"
-                for t in TradeLog.objects.filter(alpaca_order_id=mt5_order_id, status="closing"):
+                if row:
+                    t = row
                     t.status = "closed"
                     t.exit_price = close_res.get("closed_price")
                     t.realized_pnl = close_res.get("profit")
@@ -656,6 +670,7 @@ class OrderExecutionService:
         if not MT5_AVAILABLE or not client.is_connected():
             return {"connected": False, "synced": 0}
 
+        before = client.get_account_overview()
         positions = mt5_adapter.mt5.positions_get()
         if positions is None:
             # Attempt a single forced IPC reconnect if terminal restarted
@@ -671,6 +686,10 @@ class OrderExecutionService:
             else ("mt5_demo" if overview.get("mode") == "demo" else None)
         )
 
+        if active_mt5_mode is None or any(
+                before.get(k) != overview.get(k) for k in ("mode", "accountNumber", "server", "currency")):
+            return {"connected": False, "synced": 0, "complete": False}
+
         open_tickets = {
             int(position_id): position
             for position in positions
@@ -684,6 +703,8 @@ class OrderExecutionService:
         for trade in TradeLog.objects.filter(mode__in=("mt5_demo", "mt5_live"),
                                               status__in=["open", "closing", "unprotected", "submitting", "uncertain"]):
             audit = trade.execution_audit
+            if audit.get("server") and overview.get("server") != audit["server"]:
+                continue
             if audit.get("account") and overview.get("accountNumber") != audit["account"]:
                 continue
             if trade.intent_key and not trade.alpaca_order_id and trade.mode == active_mt5_mode:

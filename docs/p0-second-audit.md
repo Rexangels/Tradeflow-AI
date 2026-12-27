@@ -180,3 +180,36 @@ The disconnect test dropped Python IPC after execution and withheld the acknowle
 - After the fix, the 0.02 reconnect retest showed 0.01 in both systems after one exit, with both protections intact. Two exits at 49357.10 reconciled to -0.14 USD. All 28 focused tests passed.
 - Native partial fill remains unverified. All test sends returned 10009. The 24-hour history had 12 trade orders with one deal each and no partial order state. Retcode 10010 has simulated coverage only.
 - Four demo entries including the cleanup probe reduced the demo balance from 49.94 to 49.58 USD. Independent final check showed zero positions and pending orders.
+
+## 2026-12-27 | Demo hardening after 68ff15a
+
+Confirmed remote main before changes. Trial10 preflight was USD demo and flat. Use native account mode, recheck identity before sending, quarantine lost acknowledgements and block new real USC entries while cent sizing lacks native evidence. Exit handling remains available. Test HTTPS origin checks with an isolated Django client.
+
+### Worker interruption
+
+The disposable submission worker exited abruptly after a protected 0.01 BTCUSDm fill (10009) and before persisting the acknowledgement. A fresh Python process reopened the temporary SQLite journal, checked the original stop and target, and ran production reconciliation twice. It matched one ticket and kept it unprotected pending independent risk review. The supervisor closed that ticket. Journal P&L was -0.08 USD and a separate terminal read showed 49.50 USD with zero positions and orders. MT5 and its network remained online. No application-wide restart or broker outage is claimed.
+
+### Headway-Demo USC evidence
+
+The user selected a native USC demo after the USD checks. The initial balance was 10000 USC with zero positions and orders. At a hypothetical 1% price drop, MT5 returned the following losses and margins in USC. FX quotes were stale and only used for calculations. Gold had no usable quote.
+
+| Instrument | 0.01 loss | 0.01 margin | 0.02 loss | 0.02 margin |
+| --- | ---: | ---: | ---: | ---: |
+| BTCUSD | 4.94 | 1.48 | 9.87 | 2.96 |
+| EURUSD | 10.71 | 1.07 | 21.42 | 2.14 |
+| USDJPY | 10.10 | 1.00 | 20.21 | 2.00 |
+
+One protected 0.01 BTCUSD buy at 49398.74 had SL 49098.74 and TP 50058.74. Native stop loss was 3 USC and margin 1.48 USC. Exit at 49338.74 returned -0.60 USC without fees. Both sends returned 10009. Final balance was 9999.40 USC, zero positions and zero orders. The original journal rounded the loss to -0.01 USD. A read-only replay of the same history after the precision fix returned -0.006 USD. The deal used the MT5 adapter with a fixed lot size. The revised economic sizing path is covered separately by regression tests.
+
+### Read-only cent replay
+
+Run `.\.venv\Scripts\python.exe scripts/verify_cent_history.py` with the same Headway-Demo history and BTCUSD quote available. The checker never sends orders. At the recorded entry and stop, a 2.99 USC budget was rejected below minimum. Budgets of 3, 5.99 and 6 USC rounded down to 0.01, 0.01 and 0.02 lots. Native calculated losses were 3, 3 and 6 USC. The 0.02 case was calculation only. Replaying the original ticket returned -0.006 USD gross and zero fees.
+
+This evidence covers the sampled USD-profit cent contract. Do not extrapolate it to a different broker, a non-USD profit currency, or live automation.
+
+### Current disposition after demo hardening
+
+- P0-04 and P0-10. Fractional-cent accounting and Headway BTCUSD minimum-lot sizing verified for the recorded example. The adapter executed the trade before the sizing change. Regression and native replay verified the revised calculations separately. Live USC entries remain blocked.
+- P0-12. Local HTTPS trusted and untrusted origin tests passed. A deployed browser session remains unverified without a demo staging URL.
+- P0-13. Worker interruption and previously recorded emergency exit verified under controlled demo conditions. Connection reset, partial execution and account switching have mock coverage. No native 10010, broker network outage or full application restart was observed. A partial close remains in closing for reconciliation. Do not assume the remainder has been liquidated.
+- Final regression run on this branch passed 213 Django tests and 6 Vitest tests. Django system checks passed. Backend logs included blocked external requests, fallback calendar data and transient test database locks. The suite does not establish external service availability. Independent review remains open.

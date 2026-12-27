@@ -117,10 +117,10 @@ class ResearchTests(SimpleTestCase):
 
     def test_p10_native_margin_risk_and_p13_partial_fill(self):
         from platform_api.services import mt5_client as gateway
-        terminal = MagicMock(TRADE_RETCODE_DONE=10009, TRADE_RETCODE_DONE_PARTIAL=10010, ORDER_TYPE_BUY=0)
+        terminal = MagicMock(ACCOUNT_TRADE_MODE_DEMO=0, ACCOUNT_TRADE_MODE_REAL=2, TRADE_RETCODE_DONE=10009, TRADE_RETCODE_DONE_PARTIAL=10010, ORDER_TYPE_BUY=0)
         terminal.symbol_info.return_value = SimpleNamespace(trade_contract_size=100, digits=2, point=.01,
             trade_tick_size=.01, trade_stops_level=0, volume_min=.01, volume_step=.01, volume_max=100)
-        terminal.account_info.return_value = SimpleNamespace(login=7, equity=10000, margin_free=300, currency="USC")
+        terminal.account_info.return_value = SimpleNamespace(login=7, server="Trial", trade_mode=0, equity=10000, margin_free=300, currency="USC")
         terminal.symbol_info_tick.return_value = SimpleNamespace(ask=2000, bid=1999)
         terminal.positions_get.return_value = ()
         terminal.order_calc_profit.return_value = -100
@@ -138,6 +138,17 @@ class ResearchTests(SimpleTestCase):
             self.assertFalse(client.execute_order(**args)["success"])
             terminal.order_send.assert_not_called()
             terminal.order_calc_profit.return_value = -100
+            account = terminal.account_info.return_value
+            for account.trade_mode in (1, 2):
+                self.assertFalse(client.execute_order(**args)["success"])
+            account.trade_mode = 0
+            self.assertFalse(client.execute_order(**args, expected_mode="live")["success"])
+            self.assertFalse(client.execute_order(**args, expected_server="Other")["success"])
+            terminal.order_send.assert_not_called()
+            terminal.order_send.side_effect = ConnectionResetError()
+            self.assertTrue(client.execute_order(**args)["uncertain"])
+            terminal.order_send.assert_called_once()
+            terminal.order_send.side_effect = None
             terminal.order_send.return_value = SimpleNamespace(retcode=10010, volume=.01, order=6, price=2000)
             pos = SimpleNamespace(ticket=6, type=0, symbol="XAUUSD", volume=.01, sl=1999, tp=2002, price_open=2000)
             terminal.positions_get.side_effect = [(), (pos,)]
@@ -150,7 +161,7 @@ class ResearchTests(SimpleTestCase):
             terminal.positions_get.side_effect = [(), (pos,)]
             with patch.object(client, "close_position", return_value={"success": True}) as close:
                 result = client.execute_order(**args)
-                close.assert_called_once_with(6)
+                close.assert_called_once_with(6, expected_identity=("7", "Trial", "demo"))
                 self.assertFalse(result["protection_verified"])
                 self.assertTrue(result["protection_audit"]["emergency_close"]["success"])
 
@@ -182,6 +193,20 @@ class ExecutionTests(TestCase):
             result = Desk.execute_order(**self.order, origin=origin, signal_id=str(sig.pk), agent=self.agent)
             self.assertIn("approval", result["error"])
         self.assertFalse(TradeLog.objects.exists())
+
+    @override_settings(CSRF_TRUSTED_ORIGINS=["https://app.example.test"],
+                       CSRF_COOKIE_SECURE=True, CSRF_COOKIE_SAMESITE="None")
+    def test_p12_https_origin_checks(self):
+        api = self.client_api
+        token = api.get("/api/v1/admin/csrf", secure=True).json()["csrfToken"]
+        self.assertTrue(api.cookies["csrftoken"]["secure"])
+        self.assertEqual(api.cookies["csrftoken"]["samesite"], "None")
+        with patch.object(Desk, "execute_order", return_value={"success": False, "error": "fixture"}) as send:
+            for origin, count in [("https://other.example.test", 0), ("https://app.example.test", 1)]:
+                response = api.post("/api/v1/trading/orders", self.order, format="json", secure=True,
+                                    HTTP_ORIGIN=origin, HTTP_X_CSRFTOKEN=token, HTTP_IDEMPOTENCY_KEY="origin")
+                self.assertEqual(response.status_code == 403, count == 0)
+                self.assertEqual(send.call_count, count)
 
     def test_p12_csrf_and_bypass(self):
         api = self.client_api
@@ -266,6 +291,25 @@ class ExecutionTests(TestCase):
             self.assertIn("totalTrades", run.settings["holdout"])
             self.assertEqual(run.validation["auditVerdict"], "KILL")
 
+    def test_p13_partial_close_does_not_resubmit_or_touch_other_accounts(self):
+        from platform_api.services import mt5_client
+        client = MagicMock()
+        client.get_account_overview.return_value = dict(mode="demo", accountNumber="7", server="Trial")
+        client.close_position.return_value = dict(success=False, partial=True, filled_qty=.01)
+        row = TradeLog.objects.create(symbol="BTC/USD", side="buy", qty=.02, mode="mt5_demo",
+                    status="open", alpaca_order_id="MT5-8", execution_audit=dict(account="7", server="Trial"))
+        with patch.object(Desk, "get_active_broker", return_value="mt5"), patch.object(
+                mt5_client, "get_mt5_client", return_value=client):
+            client.get_account_overview.return_value["server"] = "Other"
+            self.assertIn("mismatch", Desk.close_position("MT5-8")["error"])
+            client.close_position.assert_not_called()
+            client.get_account_overview.return_value["server"] = "Trial"
+            self.assertTrue(Desk.close_position("MT5-8")["partial"])
+            self.assertIn("already", Desk.close_position("MT5-8")["error"])
+            client.close_position.assert_called_once_with(8, expected_identity=("7", "Trial", "demo"))
+        row.refresh_from_db()
+        self.assertEqual(row.status, "closing")
+
     def test_p13_restart_recovers_mt5_by_account_and_comment_only(self):
         from platform_api.services import mt5_client
         row = TradeLog.objects.create(intent_key="recovery", symbol="EUR/USD", side="buy", qty=0,
@@ -277,6 +321,10 @@ class ExecutionTests(TestCase):
         client = MagicMock()
         with patch.object(mt5_client, "MT5_AVAILABLE", True), patch.object(mt5_client, "mt5", terminal), \
                 patch.object(mt5_client, "get_mt5_client", return_value=client):
+            client.get_account_overview.side_effect = [
+                dict(mode="demo", accountNumber="8"), dict(mode="demo", accountNumber="7")]
+            self.assertFalse(Desk.sync_closed_mt5_trade_logs()["complete"])
+            client.get_account_overview.side_effect = None
             for account, state in [("8", "submitting"), ("7", "unprotected")]:
                 client.get_account_overview.return_value = dict(mode="demo", accountNumber=account)
                 Desk.sync_closed_mt5_trade_logs()
@@ -328,7 +376,7 @@ class ExecutionTests(TestCase):
         mt5 = MagicMock()
         mt5.instrument.return_value = SimpleNamespace(name="XAUUSD", trade_contract_size=100, volume_min=.01,
                                                       volume_step=.01, volume_max=50)
-        mt5.get_account_overview.return_value = dict(accountNumber="7", currency="USC", mode="demo")
+        mt5.get_account_overview.return_value = dict(accountNumber="7", currency="USD", mode="demo")
         mt5.execute_order.return_value = dict(success=False, error="fixture")
         with patch.object(Desk, "get_active_broker", return_value="mt5"), \
                 patch("platform_api.services.mt5_client.get_mt5_client", return_value=mt5):
@@ -341,6 +389,42 @@ class ExecutionTests(TestCase):
                 comment = mt5.execute_order.call_args.kwargs["comment"]
                 self.assertEqual(len(comment), 24)
                 self.assertEqual(TradeLog.objects.get(intent_key__startswith=comment).execution_audit["broker_comment"], comment)
+
+    def test_p10_headway_demo_cent_economics_and_fractional_cents(self):
+        from platform_api.services import mt5_client as gateway
+        info = SimpleNamespace(name="BTCUSD", trade_contract_size=1, volume_min=.01,
+                               volume_step=.01, volume_max=50, currency_profit="USD",
+                               trade_tick_value_loss=.01, trade_tick_size=.01)
+        overview = dict(accountNumber="7", currency="USC", server="Headway-Demo", mode="demo")
+        self.broker()
+        client = MagicMock()
+        client.instrument.return_value = info
+        client.get_account_overview.return_value = overview
+        client.execute_order.return_value = dict(success=False, error="fixture")
+        RiskManager.assess_order.return_value = dict(approved=True, suggested_qty=.0001, max_risk_pct=1)
+        with patch.object(Desk, "get_active_broker", return_value="mt5"), patch.object(
+                gateway, "get_mt5_client", return_value=client):
+            Desk.execute_order(symbol="BTC/USD", side="buy", qty=.01, stop_loss=98,
+                               take_profit=104, quantity_unit="lots", intent_key="cent")
+            self.assertAlmostEqual(RiskManager.assess_order.call_args.kwargs["qty"], .0001)
+            self.assertEqual(client.execute_order.call_args.kwargs["volume"], .01)
+            self.assertEqual(client.execute_order.call_args.kwargs["contract_size"], 1)
+        info.trade_tick_value_loss = 0
+        with self.assertRaises(ValueError):
+            gateway.economic_contract_size(info, overview)
+        terminal = MagicMock(DEAL_ENTRY_IN=0, DEAL_ENTRY_OUT=1)
+        terminal.account_info.return_value = SimpleNamespace(currency="USC")
+        terminal.history_orders_get.return_value = ()
+        terminal.history_deals_get.return_value = [
+            SimpleNamespace(entry=0, volume=.01, price=49398.74),
+            SimpleNamespace(entry=1, volume=.01, price=49338.74, profit=-.60, commission=-.01)]
+        adapter = gateway.MT5Client.__new__(gateway.MT5Client)
+        adapter._connected = True
+        with patch.object(gateway, "mt5", terminal), patch.object(gateway, "MT5_AVAILABLE", True):
+            summary = adapter.get_closed_position_summary(8)
+            self.assertEqual(summary["profit"], -.006)
+            self.assertAlmostEqual(summary["profit"] - summary["fee_paid"], -.0061)
+            self.assertEqual(summary["fee_paid"], .0001)
 
     def test_p04_usc_nominal_contract_vs_broker_losses(self):
         from platform_api.services.fills import effective_contract_size
