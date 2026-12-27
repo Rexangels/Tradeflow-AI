@@ -308,3 +308,23 @@ class ExecutionTests(TestCase):
                                    quantity_unit=unit, intent_key=unit)
                 self.assertEqual(RiskManager.assess_order.call_args.kwargs["qty"], expected)
                 self.assertEqual(mt5.execute_order.call_args.kwargs["volume"], expected / 100)
+
+    def test_p04_usc_nominal_contract_vs_broker_losses(self):
+        from platform_api.services.fills import effective_contract_size
+        cases = [
+            ("USDJPY", 100000, 162.053, 160.432, -10.10),
+            ("EURGBP", 100000, .83808, .82970, -10.72),
+            ("XAUUSD", 100, 3638.27, 3601.89, -36.38),
+            ("BTCUSD", 1, 49330.81, 48837.50, -4.93),
+            ("EURUSD", 100000, 1.07087, 1.06016, -10.71),
+        ]
+        bar = {"conversionRates":{"GBPUSD":1.27914}}
+        for symbol, nominal, entry, stop, expected in cases:
+            spec = dict(contractSize=nominal, payoutScale=.01, lotStep=.01, minLots=.01,
+                        maxLots=10, tickSize=.00001, marginRate=.01)
+            units = .01 * effective_contract_size(spec)
+            rate = conversion(symbol, stop, bar, "USC")
+            self.assertAlmostEqual((stop-entry)*units*rate, expected, delta=.0051)
+            self.assertAlmostEqual(base_units(abs(expected)*1.01, 1e6, entry, entry-stop, rate, spec), units)
+        with self.assertRaisesRegex(ValueError, "payoutScale"):
+            bt._simulate_trend_breakout("EURUSD", "1h", {}, {"accountCurrency":"USC"}, make_candles())

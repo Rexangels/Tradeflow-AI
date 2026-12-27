@@ -397,6 +397,8 @@ def _simulate_trend_breakout(symbol: str, timeframe: str, agent: dict, settings:
 
     account = settings.get("accountCurrency", "USD")
     contract = settings.get("instrumentContract")
+    if account == "USC" and (not contract or "payoutScale" not in contract):
+        raise ValueError("USC simulation requires a verified instrumentContract.payoutScale")
     warmup = max(warmup, settings.get("_scoreFrom", 0) - 1)
 
     # Decide whether we have enough completed bars to run true live-parity MTF resampling:

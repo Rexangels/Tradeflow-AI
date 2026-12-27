@@ -48,6 +48,7 @@ class MarketDataFeaturesQuerySerializer(serializers.Serializer):
 
 
 class LinearContractSerializer(serializers.Serializer):
+    payoutScale = serializers.ChoiceField(choices=(1.0, 0.01), required=False)
     contractSize = serializers.FloatField(min_value=1e-12)
     tickSize = serializers.FloatField(min_value=1e-12)
     minLots = serializers.FloatField(min_value=1e-12)

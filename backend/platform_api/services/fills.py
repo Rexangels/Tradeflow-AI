@@ -20,12 +20,22 @@ def conversion(symbol, price, bar, account="USD"):
     return rate * (100 if account == "USC" else 1)
 
 
+def effective_contract_size(contract):
+    """Economic base units per lot, separate from the denomination of account cash."""
+    scale = float(contract.get("payoutScale", 1))
+    size = float(contract["contractSize"])
+    if scale not in (1.0, .01) or not isfinite(size) or size <= 0:
+        raise ValueError("Unsupported linear contract payout")
+    return size * scale
+
+
 def base_units(budget, cap, price, distance, rate, contract=None):
     """Apply linear tick economics and a broker lot grid when supplied."""
     if not contract:
         return min(budget / distance, cap / price) / rate
-    size, step, minimum, maximum, margin, tick = (
-        float(contract[k]) for k in ("contractSize", "lotStep", "minLots", "maxLots", "marginRate", "tickSize"))
+    size = effective_contract_size(contract)
+    step, minimum, maximum, margin, tick = (
+        float(contract[k]) for k in ("lotStep", "minLots", "maxLots", "marginRate", "tickSize"))
     if not all(isfinite(x) and x > 0 for x in (size, step, minimum, maximum, margin, tick)):
         raise ValueError("Invalid instrument contract")
     ticks = distance / tick
